@@ -42,26 +42,34 @@ import java.util.stream.Collectors;
 /**
  * 单向文件比较（只读）：判断左侧目录里的文件是否都已经在右侧目录里。
  *
- * 按「相对路径」配对：
- *   右侧没有            -> LEFT_ONLY   （未上传）
- *   右侧有但大小不同     -> SIZE_DIFF   （没传完 / 版本不同）
- *   右侧有且大小相同     -> 视为已上传
- *   严格模式下再比内容   -> CONTENT_DIFF
+ * 匹配方式是**按内容**，不看路径：
+ *   - 只要右侧任意位置存在内容相同的文件，就算已上传
+ *   - 右侧连同样大小的文件都没有        -> SIZE_MISS
+ *   - 右侧有同样大小的文件但内容都不同   -> CONTENT_MISS
  *
- * 右侧多出来的文件不影响判定，只给个数量。
+ * 为了不把所有文件都读一遍：先按大小分桶，只有左右两侧都存在的大小才需要
+ * 计算指纹；默认取头尾各 4MB 采样（≤8MB 的文件直接全量），严格模式全量哈希。
  */
 @Slf4j
 @Service
 public class CompareService {
 
+    /** L2 采样长度：头尾各 4MB */
+    private static final long SAMPLE_BYTES = 4L * 1024 * 1024;
+
+    /** 小于等于这个大小的文件直接全量哈希 */
+    private static final long FULL_HASH_LIMIT = 8L * 1024 * 1024;
+
     private static final int READ_BUFFER = 64 * 1024;
 
-    /** 单次任务最多扫描的文件数，避免误选巨目录把内存打满 */
     private static final int MAX_FILES = 200_000;
 
     private static final int MAX_TASKS = 12;
 
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
+    private static final String SIZE_MISS = "SIZE_MISS";
+    private static final String CONTENT_MISS = "CONTENT_MISS";
 
     @Autowired
     private FileService fileService;
@@ -131,7 +139,7 @@ public class CompareService {
                     if (type == null || type.isBlank() || "all".equalsIgnoreCase(type)) return true;
                     return type.equalsIgnoreCase(e.getType());
                 })
-                .filter(e -> minSize == null || minSize <= 0 || e.getMaxSize() >= minSize)
+                .filter(e -> minSize == null || minSize <= 0 || e.getLeftSize() >= minSize)
                 .collect(Collectors.toList());
 
         int pageSize = Math.max(1, Math.min(200, size));
@@ -160,17 +168,14 @@ public class CompareService {
         CompareTask task = requireTask(taskId);
         StringBuilder sb = new StringBuilder();
         sb.append('\uFEFF');
-        sb.append("差异类型,相对路径,左侧完整路径,右侧完整路径,右侧是否存在,左侧大小(字节),右侧大小(字节),左侧修改时间,右侧修改时间\n");
+        sb.append("差异类型,相对路径,左侧完整路径,大小(字节),修改时间,说明\n");
         for (CompareEntryDTO e : task.entries) {
             sb.append(csv(typeLabel(e.getType()))).append(',')
                     .append(csv(e.getRelativePath())).append(',')
                     .append(csv(e.getLeftPath())).append(',')
-                    .append(csv(e.getRightPath())).append(',')
-                    .append(Boolean.TRUE.equals(e.getRightExists()) ? "是" : "否").append(',')
                     .append(e.getLeftSize() == null ? "" : e.getLeftSize()).append(',')
-                    .append(e.getRightSize() == null ? "" : e.getRightSize()).append(',')
                     .append(csv(e.getLeftModified())).append(',')
-                    .append(csv(e.getRightModified())).append('\n');
+                    .append(csv(e.getRightHint())).append('\n');
         }
         return sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
     }
@@ -179,67 +184,97 @@ public class CompareService {
 
     private void run(CompareTask task) {
         try {
-            Map<String, Item> left = scan(task, "LEFT", task.request.getLeftServerId(),
+            List<Item> left = scan(task, "LEFT", task.request.getLeftServerId(),
                     task.request.getLeftPath(), task.scannedLeft);
             if (task.cancelled) { finishCancelled(task); return; }
 
             task.phase = "SCAN_RIGHT";
-            Map<String, Item> right = scan(task, "RIGHT", task.request.getRightServerId(),
+            List<Item> right = scan(task, "RIGHT", task.request.getRightServerId(),
                     task.request.getRightPath(), task.scannedRight);
             if (task.cancelled) { finishCancelled(task); return; }
 
             task.phase = "COMPARING";
+
+            // 右侧按大小分桶；只有两侧都存在的尺寸才值得算指纹
+            Map<Long, List<Item>> rightBySize = new HashMap<>();
+            for (Item item : right) {
+                rightBySize.computeIfAbsent(item.size, k -> new ArrayList<>()).add(item);
+            }
+            Set<Long> leftSizes = left.stream().map(i -> i.size).collect(Collectors.toSet());
+            Set<Long> sharedSizes = rightBySize.keySet().stream()
+                    .filter(leftSizes::contains)
+                    .collect(Collectors.toSet());
+
+            List<Item> leftPending = left.stream().filter(i -> sharedSizes.contains(i.size)).collect(Collectors.toList());
+            List<Item> rightPending = right.stream().filter(i -> sharedSizes.contains(i.size)).collect(Collectors.toList());
+
+            boolean strict = Boolean.TRUE.equals(task.request.getStrict());
+            task.hashTotal = leftPending.size() + rightPending.size();
+            task.totalBytes = leftPending.stream().mapToLong(i -> bytesToRead(i.size, strict)).sum()
+                    + rightPending.stream().mapToLong(i -> bytesToRead(i.size, strict)).sum();
+
+            if (task.hashTotal > 0) {
+                task.phase = "HASHING";
+                hashItems(task, leftPending, strict);
+                hashItems(task, rightPending, strict);
+                if (task.cancelled) { finishCancelled(task); return; }
+            }
+
+            // 右侧指纹索引（按大小分组，避免不同大小但同指纹的极端情况）
+            Map<Long, Set<String>> rightFingerprints = new HashMap<>();
+            for (Item item : rightPending) {
+                if (item.fingerprint != null) {
+                    rightFingerprints
+                            .computeIfAbsent(item.size, k -> new HashSet<>())
+                            .add(item.fingerprint);
+                }
+            }
+            Set<String> leftFingerprints = leftPending.stream()
+                    .filter(i -> i.fingerprint != null)
+                    .map(i -> i.fingerprint)
+                    .collect(Collectors.toSet());
+
             List<CompareEntryDTO> entries = new ArrayList<>();
             int identical = 0;
-            List<Pair> pending = new ArrayList<>();
 
-            for (Item l : left.values()) {
-                Item r = right.get(l.relativePath);
-                if (r == null) {
-                    entries.add(toEntry(LEFT_ONLY, l, null, task.request.getRightPath()));
-                } else if (r.size != l.size) {
-                    entries.add(toEntry(SIZE_DIFF, l, r, task.request.getRightPath()));
+            for (Item item : left) {
+                List<Item> sameSizeRight = rightBySize.get(item.size);
+                if (sameSizeRight == null || sameSizeRight.isEmpty()) {
+                    entries.add(toEntry(SIZE_MISS, item, 0));
+                    continue;
+                }
+                if (item.fingerprint == null) {
+                    // 读不出来就当"没找到"，宁可多报也不漏报
+                    task.warnings.incrementAndGet();
+                    entries.add(toEntry(CONTENT_MISS, item, sameSizeRight.size()));
+                    continue;
+                }
+                Set<String> candidates = rightFingerprints.get(item.size);
+                if (candidates != null && candidates.contains(item.fingerprint)) {
+                    identical++;
                 } else {
-                    pending.add(new Pair(l, r));
+                    entries.add(toEntry(CONTENT_MISS, item, sameSizeRight.size()));
                 }
             }
 
-            // 严格模式: 大小相同的再比内容
-            boolean strict = Boolean.TRUE.equals(task.request.getStrict());
-            task.hashTotal = strict ? pending.size() : 0;
-            task.totalBytes = strict
-                    ? pending.stream().mapToLong(p -> p.left.size * 2).sum()
-                    : 0;
-
-            if (strict && !pending.isEmpty()) {
-                task.phase = "HASHING";
-                hashPairs(task, pending);
-                if (task.cancelled) { finishCancelled(task); return; }
-                for (Pair p : pending) {
-                    if (p.different) {
-                        entries.add(toEntry(CONTENT_DIFF, p.left, p.right, task.request.getRightPath()));
-                    } else {
-                        identical++;
-                    }
+            // 右侧有多少文件在左侧找不到（仅供参考，不算问题）
+            int rightUnmatched = 0;
+            for (Item item : right) {
+                if (!sharedSizes.contains(item.size)) {
+                    rightUnmatched++;
+                } else if (item.fingerprint == null || !leftFingerprints.contains(item.fingerprint)) {
+                    rightUnmatched++;
                 }
-            } else {
-                identical = pending.size();
             }
-
-            int rightOnly = (int) right.keySet().stream()
-                    .filter(p -> !left.containsKey(p))
-                    .count();
 
             entries.sort(Comparator
                     .comparingInt((CompareEntryDTO e) -> typeOrder(e.getType()))
                     .thenComparing(CompareEntryDTO::getRelativePath, String.CASE_INSENSITIVE_ORDER));
 
             task.entries = entries;
-            task.summary = summarize(task, entries, identical, rightOnly);
+            task.summary = summarize(task, entries, identical, rightUnmatched);
 
-            finish(task, "DONE", entries.isEmpty()
-                    ? "左侧文件在右侧都找到了"
-                    : null);
+            finish(task, "DONE", entries.isEmpty() ? "左侧文件在右侧都找到了相同内容" : null);
         } catch (Exception e) {
             log.warn("文件比较失败: {}", e.getMessage());
             task.status = "FAILED";
@@ -265,10 +300,11 @@ public class CompareService {
         evictOldTasks();
     }
 
-    /** 递归扫一个目录，返回 相对路径 -> 文件 的映射 */
-    private Map<String, Item> scan(CompareTask task, String side, Long serverId,
-                                   String rootPath, AtomicInteger counter) {
-        Map<String, Item> files = new LinkedHashMap<>();
+    /** 递归扫一个目录，返回文件列表（相对路径只用于展示） */
+    private List<Item> scan(CompareTask task, String side, Long serverId,
+                            String rootPath, AtomicInteger counter) {
+        List<Item> files = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
         Deque<String> queue = new ArrayDeque<>();
         Set<String> visited = new HashSet<>();
         queue.add(rootPath);
@@ -308,6 +344,7 @@ public class CompareService {
                 if (files.size() + counter.get() >= MAX_FILES) {
                     throw new IllegalStateException("文件数量超过 " + MAX_FILES + "，请选择更小的目录范围");
                 }
+                if (!seen.add(path)) continue;
 
                 Item item = new Item();
                 item.side = side;
@@ -317,32 +354,28 @@ public class CompareService {
                 item.relativePath = nfc(relativePath(rootPath, path));
                 item.size = size;
                 item.lastModified = resource.getLastModified();
-                files.put(item.relativePath, item);
+                files.add(item);
                 counter.incrementAndGet();
             }
         }
         return files;
     }
 
-    /** 严格模式：逐对读完整内容做 SHA-256 */
-    private void hashPairs(CompareTask task, List<Pair> pairs) {
+    private void hashItems(CompareTask task, List<Item> items, boolean strict) {
+        if (items.isEmpty()) return;
         AtomicInteger cursor = new AtomicInteger();
-        int threads = Math.min(4, pairs.size());
+        int threads = Math.min(4, items.size());
         List<Callable<Void>> workers = new ArrayList<>();
         for (int i = 0; i < threads; i++) {
             workers.add(() -> {
                 while (!task.cancelled) {
                     int pos = cursor.getAndIncrement();
-                    if (pos >= pairs.size()) break;
-                    Pair pair = pairs.get(pos);
+                    if (pos >= items.size()) break;
+                    Item item = items.get(pos);
                     try {
-                        String a = digest(task, pair.left);
-                        String b = digest(task, pair.right);
-                        pair.different = !a.equals(b);
+                        item.fingerprint = fingerprint(task, item, strict);
                     } catch (Exception e) {
                         task.warnings.incrementAndGet();
-                        // 读不出来就当作"不同"，宁可多报也不漏报
-                        pair.different = true;
                     } finally {
                         task.hashed.incrementAndGet();
                     }
@@ -357,54 +390,73 @@ public class CompareService {
         }
     }
 
-    private String digest(CompareTask task, Item item) throws Exception {
+    /**
+     * 内容指纹：≤8MB 或严格模式时全量，否则头尾各 4MB 采样。
+     * 摘要里带上模式与大小，避免不同模式/不同大小产生同一个值。
+     */
+    private String fingerprint(CompareTask task, Item item, boolean strict) throws Exception {
         MessageDigest md = MessageDigest.getInstance("SHA-256");
-        try (InputStream in = fileService.downloadFile(item.serverId, item.path)) {
-            byte[] buffer = new byte[READ_BUFFER];
-            int n;
-            while ((n = in.read(buffer)) > 0 && !task.cancelled) {
-                md.update(buffer, 0, n);
-                task.readBytes.addAndGet(n);
+        boolean full = strict || item.size <= FULL_HASH_LIMIT;
+        md.update((full ? "L3:" : "L2:").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        md.update(Long.toString(item.size).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+
+        if (full) {
+            try (InputStream in = fileService.downloadFile(item.serverId, item.path)) {
+                pump(task, md, in, Long.MAX_VALUE);
+            }
+        } else {
+            try (InputStream in = fileService.downloadFile(item.serverId, item.path, 0L, SAMPLE_BYTES - 1)) {
+                pump(task, md, in, SAMPLE_BYTES);
+            }
+            try (InputStream in = fileService.downloadFile(item.serverId, item.path,
+                    item.size - SAMPLE_BYTES, item.size - 1)) {
+                pump(task, md, in, SAMPLE_BYTES);
             }
         }
-        return hex(md.digest());
+        return (full ? "L3-" : "L2-") + hex(md.digest());
     }
 
-    private static final String LEFT_ONLY = "LEFT_ONLY";
-    private static final String SIZE_DIFF = "SIZE_DIFF";
-    private static final String CONTENT_DIFF = "CONTENT_DIFF";
+    private void pump(CompareTask task, MessageDigest md, InputStream in, long limit) throws IOException {
+        byte[] buffer = new byte[READ_BUFFER];
+        long remaining = limit;
+        while (remaining > 0 && !task.cancelled) {
+            int n = in.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+            if (n <= 0) break;
+            md.update(buffer, 0, n);
+            task.readBytes.addAndGet(n);
+            remaining -= n;
+        }
+    }
 
-    private CompareEntryDTO toEntry(String type, Item left, Item right, String rightRoot) {
+    private long bytesToRead(long size, boolean strict) {
+        if (strict || size <= FULL_HASH_LIMIT) return size;
+        return Math.min(size, SAMPLE_BYTES * 2);
+    }
+
+    private CompareEntryDTO toEntry(String type, Item left, int rightSameSizeCount) {
         CompareEntryDTO e = new CompareEntryDTO();
         e.setType(type);
         e.setRelativePath(left.relativePath);
         e.setLeftPath(left.path);
         e.setLeftSize(left.size);
         e.setLeftModified(fmt(left.lastModified));
-        if (right != null) {
-            e.setRightExists(true);
-            e.setRightPath(right.path);
-            e.setRightSize(right.size);
-            e.setRightModified(fmt(right.lastModified));
-            e.setMaxSize(Math.max(left.size, right.size));
+        e.setRightSameSizeCount(rightSameSizeCount);
+        if (SIZE_MISS.equals(type)) {
+            e.setRightHint("右侧没有相同大小的文件");
         } else {
-            e.setRightExists(false);
-            // 右侧没有这个文件时，给出"按右侧根目录推算出来的应有路径"，方便排查
-            e.setRightPath(join(rightRoot, left.relativePath));
-            e.setMaxSize(left.size);
+            e.setRightHint("右侧有 " + rightSameSizeCount + " 个相同大小的文件，但内容都不同");
         }
         return e;
     }
 
     private CompareSummaryDTO summarize(CompareTask task, List<CompareEntryDTO> entries,
-                                        int identical, int rightOnly) {
+                                        int identical, int rightUnmatched) {
         CompareSummaryDTO s = new CompareSummaryDTO();
         s.setDiffCount(entries.size());
-        s.setLeftOnlyCount((int) entries.stream().filter(e -> LEFT_ONLY.equals(e.getType())).count());
-        s.setSizeDiffCount((int) entries.stream().filter(e -> SIZE_DIFF.equals(e.getType())).count());
-        s.setContentDiffCount((int) entries.stream().filter(e -> CONTENT_DIFF.equals(e.getType())).count());
+        s.setSizeMissCount((int) entries.stream().filter(e -> SIZE_MISS.equals(e.getType())).count());
+        s.setContentMissCount((int) entries.stream().filter(e -> CONTENT_MISS.equals(e.getType())).count());
         s.setIdenticalCount(identical);
-        s.setRightOnlyCount(rightOnly);
+        s.setRightUnmatchedCount(rightUnmatched);
         s.setLeftFiles(task.scannedLeft.longValue());
         s.setRightFiles(task.scannedRight.longValue());
         s.setDurationMs(System.currentTimeMillis() - task.startedAtMs);
@@ -444,7 +496,7 @@ public class CompareService {
                 int done = Math.min(task.hashed.get(), task.hashTotal);
                 return 25 + (int) Math.round(65.0 * done / task.hashTotal);
             }
-            case "COMPARING": return 93;
+            case "COMPARING": return 95;
             default: return 0;
         }
     }
@@ -490,11 +542,6 @@ public class CompareService {
         return path.startsWith(prefix) ? path.substring(prefix.length()) : path;
     }
 
-    private static String join(String root, String relative) {
-        if ("/".equals(root)) return "/" + relative;
-        return root + "/" + relative;
-    }
-
     private static boolean isJunk(String name) {
         if (name == null || name.isBlank()) return true;
         String lower = name.toLowerCase();
@@ -522,17 +569,15 @@ public class CompareService {
     }
 
     private static String typeLabel(String type) {
-        if (LEFT_ONLY.equals(type)) return "右侧没有";
-        if (SIZE_DIFF.equals(type)) return "大小不同";
-        if (CONTENT_DIFF.equals(type)) return "内容不同";
+        if (SIZE_MISS.equals(type)) return "未找到（无同大小）";
+        if (CONTENT_MISS.equals(type)) return "未找到（内容不同）";
         return type;
     }
 
     private static int typeOrder(String type) {
-        if (LEFT_ONLY.equals(type)) return 0;
-        if (SIZE_DIFF.equals(type)) return 1;
-        if (CONTENT_DIFF.equals(type)) return 2;
-        return 3;
+        if (SIZE_MISS.equals(type)) return 0;
+        if (CONTENT_MISS.equals(type)) return 1;
+        return 2;
     }
 
     /* ==================== 内部数据结构 ==================== */
@@ -545,17 +590,7 @@ public class CompareService {
         String relativePath;
         long size;
         LocalDateTime lastModified;
-    }
-
-    private static class Pair {
-        final Item left;
-        final Item right;
-        volatile boolean different;
-
-        Pair(Item left, Item right) {
-            this.left = left;
-            this.right = right;
-        }
+        volatile String fingerprint;
     }
 
     private static class CompareTask {

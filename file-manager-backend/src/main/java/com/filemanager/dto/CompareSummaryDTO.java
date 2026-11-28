@@ -5,23 +5,20 @@ import lombok.Data;
 @Data
 public class CompareSummaryDTO {
 
-    /** 左侧有、右侧缺失或不一致的文件数 */
+    /** 左侧有、但右侧找不到相同内容的文件数 */
     private Integer diffCount;
 
-    /** 右侧完全没有该文件 */
-    private Integer leftOnlyCount;
+    /** 右侧连同样大小的文件都没有 */
+    private Integer sizeMissCount;
 
-    /** 右侧有同路径但大小不同 */
-    private Integer sizeDiffCount;
+    /** 右侧有同样大小的文件，但内容都不同 */
+    private Integer contentMissCount;
 
-    /** 大小相同但内容不同（仅严格模式） */
-    private Integer contentDiffCount;
-
-    /** 右侧已存在且判定一致 */
+    /** 左侧文件在右侧找到了相同内容（路径可能不同） */
     private Integer identicalCount;
 
-    /** 右侧多出来的文件数（不影响"是否都上传完"的判定） */
-    private Integer rightOnlyCount;
+    /** 右侧有、但左侧没有相同内容的文件数（仅供参考，不算问题） */
+    private Integer rightUnmatchedCount;
 
     private Long leftFiles;
 
