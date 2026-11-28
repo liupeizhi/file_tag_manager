@@ -5,7 +5,7 @@ import lombok.Data;
 import java.util.List;
 
 @Data
-public class DuplicateGroupPageDTO {
+public class ComparePageDTO {
 
     private Integer total;
 
@@ -13,5 +13,5 @@ public class DuplicateGroupPageDTO {
 
     private Integer size;
 
-    private List<DuplicateGroupDTO> items;
+    private List<CompareEntryDTO> items;
 }
