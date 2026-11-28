@@ -5,8 +5,11 @@ import lombok.Data;
 @Data
 public class CompareSummaryDTO {
 
-    /** 左侧有、但右侧找不到相同内容的文件数 */
+    /** 左侧有、但右侧找不到相同内容的文件数（按文件计） */
     private Integer diffCount;
+
+    /** 合并同内容副本后的记录条数（表格行数） */
+    private Integer entryCount;
 
     /** 右侧连同样大小的文件都没有 */
     private Integer sizeMissCount;

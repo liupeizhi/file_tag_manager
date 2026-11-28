@@ -2,6 +2,8 @@ package com.filemanager.dto;
 
 import lombok.Data;
 
+import java.util.List;
+
 /** 一条「左侧有、但右侧全目录里都找不到相同内容」的记录 */
 @Data
 public class CompareEntryDTO {
@@ -33,4 +35,10 @@ public class CompareEntryDTO {
 
     /** 右侧「同名」文件的大小（字节） */
     private Long rightSameNameSize;
+
+    /** 左侧有多少个内容完全相同的副本（含本条） */
+    private Integer duplicateCount;
+
+    /** 这些副本的完整路径（含本条） */
+    private List<String> duplicatePaths;
 }

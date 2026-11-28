@@ -168,7 +168,7 @@ public class CompareService {
         CompareTask task = requireTask(taskId);
         StringBuilder sb = new StringBuilder();
         sb.append('\uFEFF');
-        sb.append("差异类型,相对路径,左侧完整路径,大小(字节),修改时间,说明,右侧同名路径,右侧同名大小(字节)\n");
+        sb.append("差异类型,相对路径,左侧完整路径,大小(字节),修改时间,说明,右侧同名路径,右侧同名大小(字节),同内容副本数,全部副本路径\n");
         for (CompareEntryDTO e : task.entries) {
             sb.append(csv(typeLabel(e.getType()))).append(',')
                     .append(csv(e.getRelativePath())).append(',')
@@ -177,7 +177,10 @@ public class CompareService {
                     .append(csv(e.getLeftModified())).append(',')
                     .append(csv(e.getRightHint())).append(',')
                     .append(csv(e.getRightSameNamePath())).append(',')
-                    .append(e.getRightSameNameSize() == null ? "" : e.getRightSameNameSize()).append('\n');
+                    .append(e.getRightSameNameSize() == null ? "" : e.getRightSameNameSize()).append(',')
+                    .append(e.getDuplicateCount() == null ? 1 : e.getDuplicateCount()).append(',')
+                    .append(csv(e.getDuplicatePaths() == null ? null : String.join(" | ", e.getDuplicatePaths())))
+                    .append('\n');
         }
         return sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
     }
@@ -269,6 +272,7 @@ public class CompareService {
                     .forEach(i -> leftFingerprints.add(i.fingerprint));
 
             List<CompareEntryDTO> entries = new ArrayList<>();
+            Map<CompareEntryDTO, Item> itemOf = new java.util.IdentityHashMap<>();
             int identical = 0;
 
             for (Item item : left) {
@@ -279,8 +283,10 @@ public class CompareService {
                     if (item.fingerprint != null && rightUnknownFingerprints.contains(item.fingerprint)) {
                         identical++;
                     } else {
-                        entries.add(toEntry(SIZE_MISS, item, 0, sameName,
-                                "左侧服务器未返回文件大小，已按内容比对"));
+                        CompareEntryDTO e = toEntry(SIZE_MISS, item, 0, sameName,
+                                "左侧服务器未返回文件大小，已按内容比对");
+                        entries.add(e);
+                        itemOf.put(e, item);
                     }
                     continue;
                 }
@@ -291,21 +297,27 @@ public class CompareService {
                     if (item.fingerprint != null && rightUnknownFingerprints.contains(item.fingerprint)) {
                         identical++;
                     } else {
-                        entries.add(toEntry(SIZE_MISS, item, 0, sameName, null));
+                        CompareEntryDTO e = toEntry(SIZE_MISS, item, 0, sameName, null);
+                        entries.add(e);
+                        itemOf.put(e, item);
                     }
                     continue;
                 }
                 if (item.fingerprint == null) {
                     // 读不出来就当"没找到"，宁可多报也不漏报
                     task.warnings.incrementAndGet();
-                    entries.add(toEntry(CONTENT_MISS, item, sameSizeRight.size(), sameName, null));
+                    CompareEntryDTO e = toEntry(CONTENT_MISS, item, sameSizeRight.size(), sameName, null);
+                    entries.add(e);
+                    itemOf.put(e, item);
                     continue;
                 }
                 Set<String> candidates = rightFingerprints.get(item.size);
                 if (candidates != null && candidates.contains(item.fingerprint)) {
                     identical++;
                 } else {
-                    entries.add(toEntry(CONTENT_MISS, item, sameSizeRight.size(), sameName, null));
+                    CompareEntryDTO e = toEntry(CONTENT_MISS, item, sameSizeRight.size(), sameName, null);
+                    entries.add(e);
+                    itemOf.put(e, item);
                 }
             }
 
@@ -322,14 +334,61 @@ public class CompareService {
                 }
             }
 
-            entries.sort(Comparator
+            // 同一份内容在左侧可能有多个路径（相册里存了多份很常见）。为了不让报告
+            // 里出现大量"看起来重复"的行, 先按尺寸挑出可能的副本, 只对这些文件读
+            // 前 64KB 算一个快速指纹, 确认内容一致后合并成一条 —— 所有路径都保留。
+            int diffFileCount = entries.size();
+
+            Map<Long, List<CompareEntryDTO>> missingBySize = new HashMap<>();
+            for (CompareEntryDTO e : entries) {
+                Item item = itemOf.get(e);
+                if (item != null && item.sizeKnown && item.size > 0) {
+                    missingBySize.computeIfAbsent(item.size, k -> new ArrayList<>()).add(e);
+                }
+            }
+            Map<CompareEntryDTO, String> quickKeys = new java.util.IdentityHashMap<>();
+            for (List<CompareEntryDTO> bucket : missingBySize.values()) {
+                if (bucket.size() < 2) continue;
+                for (CompareEntryDTO e : bucket) {
+                    try {
+                        quickKeys.put(e, quickKey(task, itemOf.get(e)));
+                    } catch (Exception ignored) {
+                        // 读不出来就不合并, 多一行无所谓
+                    }
+                }
+            }
+
+            List<CompareEntryDTO> merged = new ArrayList<>();
+            Map<String, CompareEntryDTO> byContent = new LinkedHashMap<>();
+            for (CompareEntryDTO e : entries) {
+                String key = quickKeys.get(e);
+                if (key == null) {
+                    e.setDuplicateCount(1);
+                    e.setDuplicatePaths(new ArrayList<>(List.of(e.getLeftPath())));
+                    merged.add(e);
+                    continue;
+                }
+                CompareEntryDTO existing = byContent.get(key);
+                if (existing == null) {
+                    e.setDuplicateCount(1);
+                    e.setDuplicatePaths(new ArrayList<>(List.of(e.getLeftPath())));
+                    byContent.put(key, e);
+                    merged.add(e);
+                } else {
+                    existing.setDuplicateCount(existing.getDuplicateCount() + 1);
+                    existing.getDuplicatePaths().add(e.getLeftPath());
+                }
+            }
+
+            merged.sort(Comparator
                     .comparingInt((CompareEntryDTO e) -> typeOrder(e.getType()))
                     .thenComparing(CompareEntryDTO::getRelativePath, String.CASE_INSENSITIVE_ORDER));
 
-            task.entries = entries;
-            task.summary = summarize(task, entries, identical, rightUnmatched);
+            task.entries = merged;
+            task.diffFileCount = diffFileCount;
+            task.summary = summarize(task, merged, identical, rightUnmatched, diffFileCount);
 
-            finish(task, "DONE", entries.isEmpty() ? "左侧文件在右侧都找到了相同内容" : null);
+            finish(task, "DONE", merged.isEmpty() ? "左侧文件在右侧都找到了相同内容" : null);
         } catch (Exception e) {
             log.warn("文件比较失败: {}", e.getMessage());
             task.status = "FAILED";
@@ -475,6 +534,16 @@ public class CompareService {
         return (full ? "L3-" : "L2-") + hex(md.digest());
     }
 
+    /** 只读前 64KB 的快速指纹, 仅用于合并"同一份内容的多份副本", 不参与判定 */
+    private String quickKey(CompareTask task, Item item) throws Exception {
+        long limit = Math.min(item.size, 64 * 1024);
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        try (InputStream in = fileService.downloadFile(item.serverId, item.path, 0L, limit - 1)) {
+            pump(task, md, in, limit);
+        }
+        return limit + "-" + hex(md.digest());
+    }
+
     private void pump(CompareTask task, MessageDigest md, InputStream in, long limit) throws IOException {
         byte[] buffer = new byte[READ_BUFFER];
         long remaining = limit;
@@ -540,11 +609,14 @@ public class CompareService {
     }
 
     private CompareSummaryDTO summarize(CompareTask task, List<CompareEntryDTO> entries,
-                                        int identical, int rightUnmatched) {
+                                        int identical, int rightUnmatched, int diffFileCount) {
         CompareSummaryDTO s = new CompareSummaryDTO();
-        s.setDiffCount(entries.size());
-        s.setSizeMissCount((int) entries.stream().filter(e -> SIZE_MISS.equals(e.getType())).count());
-        s.setContentMissCount((int) entries.stream().filter(e -> CONTENT_MISS.equals(e.getType())).count());
+        s.setDiffCount(diffFileCount);
+        s.setEntryCount(entries.size());
+        s.setSizeMissCount(entries.stream().filter(e -> SIZE_MISS.equals(e.getType()))
+                .mapToInt(e -> e.getDuplicateCount() == null ? 1 : e.getDuplicateCount()).sum());
+        s.setContentMissCount(entries.stream().filter(e -> CONTENT_MISS.equals(e.getType()))
+                .mapToInt(e -> e.getDuplicateCount() == null ? 1 : e.getDuplicateCount()).sum());
         s.setIdenticalCount(identical);
         s.setRightUnmatchedCount(rightUnmatched);
         s.setLeftUnknownSizeCount(task.leftUnknownSizeCount);
@@ -715,6 +787,7 @@ public class CompareService {
         volatile String leftLabel = "";
         volatile String rightLabel = "";
         volatile int leftUnknownSizeCount = 0;
+        volatile int diffFileCount = 0;
         volatile int rightUnknownSizeCount = 0;
 
         final AtomicInteger scannedLeft = new AtomicInteger();

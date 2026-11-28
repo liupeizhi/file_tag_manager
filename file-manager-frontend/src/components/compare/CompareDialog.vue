@@ -152,6 +152,9 @@
           <template v-if="task.summary.leftUnknownSizeCount">
             左侧有 {{ task.summary.leftUnknownSizeCount }} 个文件未返回大小，已改为按内容比对。
           </template>
+          <template v-if="task.summary.entryCount < task.summary.diffCount">
+            同内容的多份副本已合并：{{ task.summary.diffCount }} 个文件显示为 {{ task.summary.entryCount }} 条记录（悬停「副本」可看全部路径）。
+          </template>
           <template v-if="!strict">当前按「大小 + 头尾采样」判断。</template>
         </div>
 
@@ -170,6 +173,17 @@
               </template>
             </el-table-column>
             <el-table-column prop="relativePath" label="相对路径" min-width="180" show-overflow-tooltip />
+            <el-table-column label="副本" width="76" align="center">
+              <template #default="{ row }">
+                <el-tooltip v-if="row.duplicateCount > 1" placement="top">
+                  <template #content>
+                    <div v-for="p in row.duplicatePaths" :key="p" class="dup-path">{{ p }}</div>
+                  </template>
+                  <span class="dup-count">×{{ row.duplicateCount }}</span>
+                </el-tooltip>
+                <span v-else class="dup-count muted">1</span>
+              </template>
+            </el-table-column>
             <el-table-column label="左侧完整路径" min-width="260" show-overflow-tooltip>
               <template #default="{ row }">{{ row.leftPath }}</template>
             </el-table-column>
@@ -753,6 +767,23 @@ defineExpose({ open })
 
 .cmp-table :deep(.cell) {
   font-size: 12px;
+}
+
+.dup-count {
+  cursor: default;
+  color: #e6a23c;
+  font-weight: 600;
+}
+
+.dup-count.muted {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.dup-path {
+  font-size: 12px;
+  line-height: 1.6;
+  word-break: break-all;
 }
 
 .missing {
