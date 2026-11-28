@@ -47,9 +47,9 @@
         </el-button>
       </el-tooltip>
 
-      <el-tooltip content="重复文件检测" placement="bottom">
-        <el-button circle class="icon-button duplicate-button" @click="emit('open-duplicate')">
-          <el-icon :size="16"><CopyDocument /></el-icon>
+      <el-tooltip content="文件比较" placement="bottom">
+        <el-button circle class="icon-button compare-button" @click="emit('open-compare')">
+          <el-icon :size="16"><Files /></el-icon>
         </el-button>
       </el-tooltip>
 
@@ -110,10 +110,10 @@ import { useRouter } from 'vue-router'
 import { useServerStore } from '@/store/server'
 import { useUserStore } from '@/store/user'
 import { useFileStore } from '@/store/file'
-import { Monitor, Setting, FolderOpened, User, SwitchButton, ArrowDown, Switch, Brush, Connection, CopyDocument } from '@element-plus/icons-vue'
+import { Monitor, Setting, FolderOpened, User, SwitchButton, ArrowDown, Switch, Brush, Connection, Files } from '@element-plus/icons-vue'
 import ThemeSwitcher from '@/components/common/ThemeSwitcher.vue'
 
-const emit = defineEmits(['open-tag-graph', 'open-dir-graph', 'open-duplicate'])
+const emit = defineEmits(['open-tag-graph', 'open-dir-graph', 'open-compare'])
 
 const router = useRouter()
 const serverStore = useServerStore()

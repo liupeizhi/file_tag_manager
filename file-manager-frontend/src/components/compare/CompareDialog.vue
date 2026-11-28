@@ -1,20 +1,20 @@
 <template>
   <el-dialog
     v-model="visible"
-    title="重复文件检测"
-    width="92%"
+    title="文件比较"
+    width="94%"
     top="4vh"
-    class="dup-dialog"
+    class="cmp-dialog"
     destroy-on-close
     @closed="handleClosed"
   >
-    <div class="dup-body">
+    <div class="cmp-body">
       <!-- 目录选择 -->
       <div class="pick-row">
         <div class="pick-card">
           <div class="pick-title">
             左侧目录
-            <span class="pick-tag">基准</span>
+            <span class="pick-tag">源</span>
           </div>
           <el-select
             v-model="left.serverId"
@@ -30,10 +30,10 @@
           </div>
         </div>
 
-        <div class="pick-arrow">↔</div>
+        <div class="pick-arrow">→</div>
 
         <div class="pick-card">
-          <div class="pick-title">右侧目录</div>
+          <div class="pick-title">右侧目录（应有左侧的全部文件）</div>
           <el-select
             v-model="right.serverId"
             placeholder="选择服务器"
@@ -63,7 +63,7 @@
         />
         <span class="opt-unit">MB</span>
         <el-checkbox v-model="ignoreHidden">忽略隐藏/系统文件</el-checkbox>
-        <el-tooltip content="对所有候选读完整文件计算哈希，最准但最慢；默认只读头尾各 4MB" placement="top">
+        <el-tooltip content="对「右侧存在且大小相同」的文件再读内容哈希，能发现同大小但内容不同的情况" placement="top">
           <el-checkbox v-model="strict">严格模式</el-checkbox>
         </el-tooltip>
 
@@ -90,52 +90,48 @@
 
       <!-- 进度 -->
       <div v-if="task" class="progress-box">
-        <el-progress
-          :percentage="task.percent || 0"
-          :status="progressStatus"
-          :stroke-width="10"
-        />
+        <el-progress :percentage="task.percent || 0" :status="progressStatus" :stroke-width="10" />
         <div class="progress-meta">
           <span class="phase">{{ phaseText }}</span>
-          <span v-if="task.scannedLeft || task.scannedRight">
-            左 {{ task.scannedLeft }} · 右 {{ task.scannedRight }} 个文件
-          </span>
-          <span v-if="task.candidateCount">
-            候选 {{ task.candidateCount }} · 已算 {{ task.hashedCount }}
-          </span>
-          <span v-if="task.totalBytes">
-            已读 {{ formatFileSize(task.readBytes || 0) }} / {{ formatFileSize(task.totalBytes) }}
-          </span>
+          <span>左 {{ task.scannedLeft }} · 右 {{ task.scannedRight }} 个文件</span>
+          <span v-if="task.hashTotal">已比对内容 {{ task.hashedCount }}/{{ task.hashTotal }}</span>
           <span v-if="task.warningCount" class="warn">跳过 {{ task.warningCount }} 个读取失败的文件</span>
           <span v-if="task.status === 'FAILED'" class="error">{{ task.message }}</span>
           <span v-else-if="task.message && task.status !== 'RUNNING'" class="msg">{{ task.message }}</span>
         </div>
-        <div class="progress-tip">
-          {{ leftLabel }} ↔ {{ rightLabel }}
-        </div>
+        <div class="progress-tip">{{ leftLabel }} → {{ rightLabel }}</div>
       </div>
 
       <!-- 结果 -->
       <template v-if="task && task.status === 'DONE' && task.summary">
         <div class="summary">
-          <div class="sum-item">
-            <b>{{ task.summary.groupCount }}</b><span>重复组</span>
-          </div>
-          <div class="sum-item">
-            <b>{{ task.summary.fileCount }}</b><span>涉及文件</span>
-          </div>
           <div class="sum-item highlight">
-            <b>{{ formatFileSize(task.summary.reclaimableBytes) }}</b><span>可回收（潜力值）</span>
+            <b>{{ task.summary.diffCount }}</b><span>未在右侧找到</span>
           </div>
           <div class="sum-item">
-            <b>{{ task.summary.verifiedGroupCount }}</b><span>已确认</span>
+            <b>{{ task.summary.leftOnlyCount }}</b><span>右侧没有</span>
+          </div>
+          <div class="sum-item">
+            <b>{{ task.summary.sizeDiffCount }}</b><span>大小不同</span>
+          </div>
+          <div class="sum-item">
+            <b>{{ task.summary.contentDiffCount }}</b><span>内容不同</span>
+          </div>
+          <div class="sum-item">
+            <b>{{ task.summary.identicalCount }}</b><span>已存在</span>
           </div>
           <div class="sum-actions">
-            <el-button size="small" :disabled="!groupTotal" @click="exportCsv">导出 CSV</el-button>
+            <el-button size="small" :disabled="!entryTotal" @click="exportCsv">导出报告 CSV</el-button>
           </div>
         </div>
 
         <div class="filter-row">
+          <el-radio-group v-model="filters.type" size="small" @change="applyFilters">
+            <el-radio-button value="all">全部</el-radio-button>
+            <el-radio-button value="LEFT_ONLY">右侧没有</el-radio-button>
+            <el-radio-button value="SIZE_DIFF">大小不同</el-radio-button>
+            <el-radio-button value="CONTENT_DIFF" :disabled="!strict">内容不同</el-radio-button>
+          </el-radio-group>
           <span class="opt-label">最小</span>
           <el-input-number
             v-model="filters.minSizeMb"
@@ -146,63 +142,73 @@
             @change="applyFilters"
           />
           <span class="opt-unit">MB</span>
-          <el-radio-group v-model="filters.verified" size="small" @change="applyFilters">
-            <el-radio-button value="all">全部</el-radio-button>
-            <el-radio-button value="yes">已确认</el-radio-button>
-            <el-radio-button value="no">未确认</el-radio-button>
-          </el-radio-group>
-          <span class="filter-count">共 {{ groupTotal }} 组</span>
+          <span class="filter-count">共 {{ entryTotal }} 项</span>
         </div>
 
-        <div class="result-hint">只比较左右两边之间；某个目录自己内部的重复不计入结果。</div>
-
-        <el-empty v-if="!groupTotal" description="两个目录之间没有相同的文件" />
-
-        <div v-else class="group-list">
-          <div v-for="g in groups" :key="g.id" class="dup-group">
-            <div class="group-head">
-              <span class="g-title">{{ g.members.length }} 个副本 · {{ formatFileSize(g.size) }}</span>
-              <span class="g-sample" :title="g.members[0]?.path">{{ g.members[0]?.relativePath }}</span>
-              <el-tag v-if="g.verified" size="small" type="success" effect="plain">已确认</el-tag>
-              <span class="g-reclaim">可回收 {{ formatFileSize(g.reclaimableBytes) }}</span>
-              <div class="g-actions">
-                <el-button link size="small" :loading="verifyingId === g.id" @click="verify(g)">
-                  复核
-                </el-button>
-                <el-button link size="small" @click="copyPaths(g)">复制路径</el-button>
-                <el-button link size="small" @click="toggleGroup(g.id)">
-                  {{ expanded[g.id] ? '收起' : '展开' }}
-                </el-button>
-              </div>
-            </div>
-
-            <div v-show="expanded[g.id]" class="members">
-              <div v-for="m in g.members" :key="m.path" class="member">
-                <span class="side" :class="m.side === 'LEFT' ? 'left' : 'right'">
-                  {{ m.side === 'LEFT' ? '左' : '右' }}
-                </span>
-                <span class="m-path" :title="m.path">{{ m.relativePath }}</span>
-                <span class="m-time">{{ m.lastModified || '' }}</span>
-              </div>
-            </div>
-          </div>
+        <div class="result-hint">
+          只检查左侧的文件是否都在右侧；右侧多出来的
+          {{ task.summary.rightOnlyCount }} 个文件不影响结论。
+          <template v-if="!strict">当前按「路径 + 大小」判断，未读取内容。</template>
         </div>
 
-        <el-pagination
-          v-if="groupTotal > pageSize"
-          class="pager"
-          layout="prev, pager, next"
-          :total="groupTotal"
-          :page-size="pageSize"
-          :current-page="page + 1"
-          @current-change="handlePageChange"
+        <el-empty
+          v-if="!entryTotal"
+          description="左侧的文件在右侧都能找到"
         />
+
+        <template v-else>
+          <el-table :data="entries" size="small" border class="cmp-table" height="44vh">
+            <el-table-column label="类型" width="100">
+              <template #default="{ row }">
+                <el-tag size="small" :type="tagType(row.type)" effect="plain">
+                  {{ typeLabel(row.type) }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column prop="relativePath" label="相对路径" min-width="180" show-overflow-tooltip />
+            <el-table-column label="左侧完整路径" min-width="240" show-overflow-tooltip>
+              <template #default="{ row }">{{ row.leftPath }}</template>
+            </el-table-column>
+            <el-table-column label="右侧完整路径" min-width="240" show-overflow-tooltip>
+              <template #default="{ row }">
+                <span :class="{ missing: !row.rightExists }">
+                  {{ row.rightPath }}<template v-if="!row.rightExists">（不存在）</template>
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column label="大小（左 / 右）" width="160">
+              <template #default="{ row }">
+                {{ formatFileSize(row.leftSize) }}
+                <template v-if="row.rightSize != null"> / {{ formatFileSize(row.rightSize) }}</template>
+                <template v-else> / —</template>
+              </template>
+            </el-table-column>
+            <el-table-column label="修改时间（左）" width="160">
+              <template #default="{ row }">{{ row.leftModified || '—' }}</template>
+            </el-table-column>
+            <el-table-column label="操作" width="90" fixed="right">
+              <template #default="{ row }">
+                <el-button link size="small" @click="copyPaths(row)">复制路径</el-button>
+              </template>
+            </el-table-column>
+          </el-table>
+
+          <el-pagination
+            v-if="entryTotal > pageSize"
+            class="pager"
+            layout="total, prev, pager, next"
+            :total="entryTotal"
+            :page-size="pageSize"
+            :current-page="page + 1"
+            @current-change="handlePageChange"
+          />
+        </template>
       </template>
     </div>
   </el-dialog>
 
   <!-- 目录选择 -->
-  <el-dialog v-model="pickerVisible" title="选择目录" width="460px" append-to-body class="dup-picker">
+  <el-dialog v-model="pickerVisible" title="选择目录" width="460px" append-to-body class="cmp-picker">
     <div class="picker-server">{{ pickerServerName }}</div>
     <el-tree
       ref="pickerTreeRef"
@@ -228,18 +234,17 @@
 </template>
 
 <script setup>
-import { ref, reactive, computed, nextTick } from 'vue'
+import { ref, reactive, computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useServerStore } from '@/store/server'
 import { getDirectoryTree } from '@/api/file'
 import {
-  startDuplicateCompare,
-  getDuplicateTask,
-  getDuplicateGroups,
-  verifyDuplicateGroup,
-  cancelDuplicateTask,
-  exportDuplicateCsv
-} from '@/api/duplicate'
+  startCompare,
+  getCompareTask,
+  getCompareEntries,
+  cancelCompare,
+  exportCompareCsv
+} from '@/api/compare'
 import { formatFileSize } from '@/utils/file-type'
 
 const serverStore = useServerStore()
@@ -256,38 +261,15 @@ const task = ref(null)
 const leftLabel = ref('')
 const rightLabel = ref('')
 
-const groups = ref([])
-const groupTotal = ref(0)
+const entries = ref([])
+const entryTotal = ref(0)
 const page = ref(0)
 const pageSize = 20
-const filters = reactive({ minSizeMb: 0, verified: 'all' })
-const expanded = reactive({})
-const verifyingId = ref('')
+const filters = reactive({ type: 'all', minSizeMb: 0 })
 
 let timer = null
 
 const running = computed(() => task.value?.status === 'RUNNING')
-
-/** 与后端一致: 合并重复斜杠、去掉末尾斜杠; 同一台服务器的路径不区分大小写 */
-function normalizePath(path) {
-  if (path == null) return ''
-  let s = String(path).trim().replace(/\\/g, '/')
-  if (!s) return ''
-  if (!s.startsWith('/')) s = '/' + s
-  s = s.replace(/\/{2,}/g, '/')
-  while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1)
-  return s
-}
-
-const sameTarget = computed(() => {
-  const l = normalizePath(left.path)
-  const r = normalizePath(right.path)
-  if (!l || !r) return false
-  if (left.serverId == null || left.serverId !== right.serverId) return false
-  return l.toLowerCase() === r.toLowerCase()
-})
-
-
 const progressStatus = computed(() => {
   const s = task.value?.status
   if (s === 'DONE') return 'success'
@@ -300,12 +282,26 @@ const phaseText = computed(() => {
   switch (task.value?.phase) {
     case 'SCAN_LEFT': return '正在扫描左侧目录…'
     case 'SCAN_RIGHT': return '正在扫描右侧目录…'
-    case 'HASHING': return '正在计算文件指纹（只读，不会改动任何文件）'
-    case 'GROUPING': return '正在整理重复组…'
+    case 'HASHING': return '正在比对内容（只读）…'
+    case 'COMPARING': return '正在整理差异…'
     case 'DONE': return '比较完成'
     default: return ''
   }
 })
+
+function typeLabel(type) {
+  if (type === 'LEFT_ONLY') return '右侧没有'
+  if (type === 'SIZE_DIFF') return '大小不同'
+  if (type === 'CONTENT_DIFF') return '内容不同'
+  return type
+}
+
+function tagType(type) {
+  if (type === 'LEFT_ONLY') return 'danger'
+  if (type === 'SIZE_DIFF') return 'warning'
+  if (type === 'CONTENT_DIFF') return 'warning'
+  return 'info'
+}
 
 /* ---------------- 打开 / 关闭 ---------------- */
 
@@ -315,11 +311,9 @@ function open(options = {}) {
   left.serverId = serverId
   right.serverId = serverId
   left.path = options.path || '/'
-  // 左侧就在根目录时, 右侧默认留空 —— 否则两边会是同一个目录
   right.path = (options.path || '/') === '/' ? '' : '/'
-  // 每次打开都重置筛选, 免得上次的状态让人以为结果不对
+  filters.type = 'all'
   filters.minSizeMb = 0
-  filters.verified = 'all'
   resetResult()
   visible.value = true
 }
@@ -327,17 +321,15 @@ function open(options = {}) {
 function resetResult() {
   stopTimer()
   task.value = null
-  groups.value = []
-  groupTotal.value = 0
+  entries.value = []
+  entryTotal.value = 0
   page.value = 0
-  verifyingId.value = ''
-  Object.keys(expanded).forEach((k) => delete expanded[k])
 }
 
 function handleClosed() {
   stopTimer()
   if (task.value?.status === 'RUNNING' && task.value?.id) {
-    cancelDuplicateTask(task.value.id).catch(() => {})
+    cancelCompare(task.value.id).catch(() => {})
   }
 }
 
@@ -356,7 +348,7 @@ async function start() {
   starting.value = true
   resetResult()
   try {
-    const res = await startDuplicateCompare({
+    const res = await startCompare({
       leftServerId: left.serverId,
       rightServerId: right.serverId,
       leftPath: left.path.trim(),
@@ -372,10 +364,8 @@ async function start() {
       percent: 0,
       scannedLeft: 0,
       scannedRight: 0,
-      candidateCount: 0,
+      hashTotal: 0,
       hashedCount: 0,
-      readBytes: 0,
-      totalBytes: 0,
       warningCount: 0
     }
     leftLabel.value = `${serverName(left.serverId)} · ${left.path.trim()}`
@@ -397,13 +387,13 @@ function poll() {
   timer = setInterval(async () => {
     if (!task.value?.id) return
     try {
-      const t = await getDuplicateTask(task.value.id)
+      const t = await getCompareTask(task.value.id)
       task.value = t
       if (t.status !== 'RUNNING') {
         stopTimer()
         if (t.status === 'DONE') {
           page.value = 0
-          loadGroups()
+          loadEntries()
         }
       }
     } catch (e) {
@@ -422,7 +412,7 @@ function stopTimer() {
 async function cancel() {
   if (!task.value?.id) return
   try {
-    await cancelDuplicateTask(task.value.id)
+    await cancelCompare(task.value.id)
   } catch (e) {
     // 已提示
   }
@@ -430,64 +420,39 @@ async function cancel() {
 
 /* ---------------- 结果 ---------------- */
 
-async function loadGroups() {
+async function loadEntries() {
   if (!task.value?.id) return
   try {
-    const res = await getDuplicateGroups(task.value.id, {
+    const res = await getCompareEntries(task.value.id, {
       page: page.value,
       size: pageSize,
-      minSize: filters.minSizeMb > 0 ? Math.round(filters.minSizeMb * 1024 * 1024) : undefined,
-      verified: filters.verified === 'all' ? undefined : filters.verified
+      type: filters.type === 'all' ? undefined : filters.type,
+      minSize: filters.minSizeMb > 0 ? Math.round(filters.minSizeMb * 1024 * 1024) : undefined
     })
-    groups.value = res.items || []
-    groupTotal.value = res.total || 0
+    entries.value = res.items || []
+    entryTotal.value = res.total || 0
   } catch (e) {
-    groups.value = []
-    groupTotal.value = 0
+    entries.value = []
+    entryTotal.value = 0
   }
 }
 
 function applyFilters() {
   page.value = 0
-  loadGroups()
+  loadEntries()
 }
 
 function handlePageChange(p) {
   page.value = p - 1
-  loadGroups()
+  loadEntries()
 }
 
-function toggleGroup(id) {
-  expanded[id] = !expanded[id]
-}
-
-async function verify(group) {
-  verifyingId.value = group.id
-  try {
-    const res = await verifyDuplicateGroup(task.value.id, group.id)
-    if (res.mismatch) {
-      ElMessage.warning(res.message || '复核后发现内容并不相同')
-    } else {
-      ElMessage.success('已确认：内容一致')
-      Object.assign(group, res)
-    }
-    // 复核可能改变统计(误判会被移出结果)
-    task.value = await getDuplicateTask(task.value.id)
-    await loadGroups()
-  } catch (e) {
-    // 已提示
-  } finally {
-    verifyingId.value = ''
-  }
-}
-
-async function copyPaths(group) {
-  const text = group.members.map((m) => m.path).join('\n')
+async function copyPaths(row) {
+  const text = [row.leftPath, row.rightExists ? row.rightPath : ''].filter(Boolean).join('\n')
   try {
     await navigator.clipboard.writeText(text)
-    ElMessage.success(`已复制 ${group.members.length} 条路径`)
+    ElMessage.success('已复制路径')
   } catch (e) {
-    // 退回到 textarea 方案
     const ta = document.createElement('textarea')
     ta.value = text
     document.body.appendChild(ta)
@@ -500,11 +465,11 @@ async function copyPaths(group) {
 
 async function exportCsv() {
   try {
-    const res = await exportDuplicateCsv(task.value.id)
+    const res = await exportCompareCsv(task.value.id)
     const url = URL.createObjectURL(res.data)
     const a = document.createElement('a')
     a.href = url
-    a.download = `duplicates-${task.value.id}.csv`
+    a.download = `compare-${task.value.id}.csv`
     document.body.appendChild(a)
     a.click()
     document.body.removeChild(a)
@@ -518,10 +483,9 @@ async function exportCsv() {
 
 const pickerVisible = ref(false)
 const pickerSide = ref('left')
-/** 目录树有懒加载缓存, 换服务器/重新打开时靠换 key 强制重建 */
-const pickerKey = ref(0)
 const pickerTarget = ref(null)
 const pickerTreeRef = ref(null)
+const pickerKey = ref(0)
 const treeProps = { label: 'name', isLeaf: () => false }
 
 const pickerServerName = computed(() => {
@@ -540,23 +504,6 @@ function openPicker(side) {
   // 每次打开都重建目录树, 避免看到上一次(甚至另一台服务器)的缓存节点
   pickerKey.value++
   pickerVisible.value = true
-}
-
-/**
- * 切换服务器: 目录属于旧服务器, 必须重置。
- * 同时清掉旧结果 —— 它们对应的是上一对服务器/目录。
- */
-function handleServerChange(side) {
-  if (task.value?.status === 'RUNNING' && task.value?.id) {
-    cancelDuplicateTask(task.value.id).catch(() => {})
-  }
-  const target = side === 'left' ? left : right
-  target.path = '/'
-  resetResult()
-  pickerKey.value++
-  if (pickerVisible.value && pickerSide.value === side) {
-    pickerVisible.value = false
-  }
 }
 
 async function loadPickerNode(node, resolve) {
@@ -584,18 +531,51 @@ function confirmPicker() {
   pickerVisible.value = false
 }
 
+/** 切换服务器: 目录属于旧服务器, 必须重置, 同时清掉旧结果 */
+function handleServerChange(side) {
+  if (task.value?.status === 'RUNNING' && task.value?.id) {
+    cancelCompare(task.value.id).catch(() => {})
+  }
+  const target = side === 'left' ? left : right
+  target.path = '/'
+  resetResult()
+  pickerKey.value++
+  if (pickerVisible.value && pickerSide.value === side) {
+    pickerVisible.value = false
+  }
+}
+
+/* ---------------- 同一目录校验 ---------------- */
+
+function normalizePath(path) {
+  if (path == null) return ''
+  let s = String(path).trim().replace(/\\/g, '/')
+  if (!s) return ''
+  if (!s.startsWith('/')) s = '/' + s
+  s = s.replace(/\/{2,}/g, '/')
+  while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1)
+  return s
+}
+
+const sameTarget = computed(() => {
+  const l = normalizePath(left.path)
+  const r = normalizePath(right.path)
+  if (!l || !r) return false
+  if (left.serverId == null || left.serverId !== right.serverId) return false
+  return l.toLowerCase() === r.toLowerCase()
+})
+
 defineExpose({ open })
 </script>
 
 <style scoped>
-.dup-body {
+.cmp-body {
   display: flex;
   flex-direction: column;
   gap: 14px;
   min-height: 200px;
 }
 
-/* 目录选择 */
 .pick-row {
   display: flex;
   align-items: stretch;
@@ -650,7 +630,6 @@ defineExpose({ open })
   font-size: 18px;
 }
 
-/* 选项 */
 .pick-warning {
   padding: 8px 12px;
   font-size: 12px;
@@ -688,7 +667,6 @@ defineExpose({ open })
   gap: 8px;
 }
 
-/* 进度 */
 .progress-box {
   padding: 12px 14px;
   border: 1px solid var(--border-color);
@@ -724,7 +702,6 @@ defineExpose({ open })
   word-break: break-all;
 }
 
-/* 汇总 */
 .summary {
   display: flex;
   align-items: center;
@@ -753,14 +730,13 @@ defineExpose({ open })
 }
 
 .sum-item.highlight b {
-  color: #e6a23c;
+  color: #f56c6c;
 }
 
 .sum-actions {
   margin-left: auto;
 }
 
-/* 过滤 */
 .filter-row {
   display: flex;
   align-items: center;
@@ -774,37 +750,6 @@ defineExpose({ open })
   color: var(--text-muted);
 }
 
-/* 重复组 */
-.group-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  max-height: 46vh;
-  overflow: auto;
-  padding-right: 4px;
-}
-
-.dup-group {
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-control);
-  background: var(--bg-card);
-  overflow: hidden;
-}
-
-.group-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 12px;
-  flex-wrap: wrap;
-}
-
-.g-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
 .result-hint {
   padding: 8px 12px;
   font-size: 12px;
@@ -814,79 +759,18 @@ defineExpose({ open })
   background: var(--bg-secondary);
 }
 
-.g-sample {
-  flex: 1;
-  min-width: 120px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
-.g-reclaim {
-  font-size: 12px;
-  color: #e6a23c;
-}
-
-.g-actions {
-  margin-left: auto;
-  display: flex;
-  gap: 4px;
-}
-
-.members {
-  border-top: 1px dashed var(--border-color);
-  padding: 6px 12px 10px;
-}
-
-.member {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 4px 0;
+.cmp-table :deep(.cell) {
   font-size: 12px;
 }
 
-.side {
-  flex-shrink: 0;
-  width: 20px;
-  height: 18px;
-  line-height: 18px;
-  text-align: center;
-  border-radius: 4px;
-  font-size: 11px;
-}
-
-.side.left {
-  color: #409eff;
-  background: rgba(64, 158, 255, 0.12);
-}
-
-.side.right {
-  color: #67c23a;
-  background: rgba(103, 194, 58, 0.12);
-}
-
-.m-path {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-primary);
-}
-
-.m-time {
-  flex-shrink: 0;
-  color: var(--text-muted);
+.missing {
+  color: #f56c6c;
 }
 
 .pager {
   justify-content: center;
 }
 
-/* 目录选择器 */
 .picker-server {
   margin-bottom: 8px;
   font-size: 12px;

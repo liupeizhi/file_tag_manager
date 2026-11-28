@@ -3,7 +3,7 @@
     <AppHeader
       @open-tag-graph="openTagGraph"
       @open-dir-graph="openServerDirGraph"
-      @open-duplicate="openDuplicateFinder"
+      @open-compare="openCompare"
     />
     <div class="main-content">
       <div class="sidebar-wrapper" :style="{ width: isSidebarCollapsed ? '0px' : sidebarWidth + 'px' }">
@@ -80,7 +80,7 @@
       @preview-file="handleGraphPreview"
     />
 
-    <DuplicateFinderDialog ref="duplicateDialogRef" />
+    <CompareDialog ref="compareDialogRef" />
 
     <RelationGraphDialog
       ref="fileGraphRef"
@@ -106,7 +106,7 @@ import HistoryList from '@/components/history/HistoryList.vue'
 import FavoriteList from '@/components/favorite/FavoriteList.vue'
 import FilePreview from '@/components/preview/FilePreview.vue'
 import RelationGraphDialog from '@/components/graph/RelationGraphDialog.vue'
-import DuplicateFinderDialog from '@/components/duplicate/DuplicateFinderDialog.vue'
+import CompareDialog from '@/components/compare/CompareDialog.vue'
 import { loadTagGraph, loadDirectoryGraph, loadFileGraph } from '@/utils/graph-loaders'
 import { getFilesByTagWithDetails, createTag, deleteTag } from '@/api/tag'
 import { useServerStore } from '@/store/server'
@@ -132,7 +132,7 @@ const fileListRef = ref(null)
 const tagGraphRef = ref(null)
 const dirGraphRef = ref(null)
 const fileGraphRef = ref(null)
-const duplicateDialogRef = ref(null)
+const compareDialogRef = ref(null)
 
 const tagLegend = [
   { label: '标签组', dotClass: 'dot-group' },
@@ -147,9 +147,9 @@ const fileLegend = [
   { label: '标签', dotClass: 'dot-tag' }
 ]
 
-/** 顶栏: 重复文件检测 */
-function openDuplicateFinder() {
-  duplicateDialogRef.value?.open({
+/** 顶栏: 文件比较 */
+function openCompare() {
+  compareDialogRef.value?.open({
     serverId: serverStore.currentServer?.id,
     path: fileStore.currentPath || '/'
   })
