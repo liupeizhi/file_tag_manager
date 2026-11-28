@@ -9,6 +9,8 @@ public class FileResource {
     private String name;
     private boolean isDirectory;
     private long size;
+    /** 服务端是否返回了 content-length; false 表示大小未知(不是空文件) */
+    private boolean sizeKnown = true;
     private LocalDateTime lastModified;
     private String contentType;
     

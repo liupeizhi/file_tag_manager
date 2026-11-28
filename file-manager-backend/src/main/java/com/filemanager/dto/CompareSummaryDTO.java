@@ -20,6 +20,12 @@ public class CompareSummaryDTO {
     /** 右侧有、但左侧没有相同内容的文件数（仅供参考，不算问题） */
     private Integer rightUnmatchedCount;
 
+    /** 左侧服务器未返回大小的文件数（已按内容比对） */
+    private Integer leftUnknownSizeCount;
+
+    /** 右侧服务器未返回大小的文件数（已按内容比对） */
+    private Integer rightUnknownSizeCount;
+
     private Long leftFiles;
 
     private Long rightFiles;

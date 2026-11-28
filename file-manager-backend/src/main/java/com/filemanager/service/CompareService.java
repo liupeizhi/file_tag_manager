@@ -190,39 +190,63 @@ public class CompareService {
                     task.request.getLeftPath(), task.scannedLeft);
             if (task.cancelled) { finishCancelled(task); return; }
 
+            task.leftUnknownSizeCount = (int) left.stream().filter(i -> !i.sizeKnown).count();
             task.phase = "SCAN_RIGHT";
             List<Item> right = scan(task, "RIGHT", task.request.getRightServerId(),
                     task.request.getRightPath(), task.scannedRight);
             if (task.cancelled) { finishCancelled(task); return; }
 
+            task.rightUnknownSizeCount = (int) right.stream().filter(i -> !i.sizeKnown).count();
             task.phase = "COMPARING";
 
-            // 右侧按大小分桶；只有两侧都存在的尺寸才值得算指纹
+            // 右侧按大小分桶；大小未知的单独放一边, 之后按内容比对
             Map<Long, List<Item>> rightBySize = new HashMap<>();
+            List<Item> rightUnknownSize = new ArrayList<>();
             for (Item item : right) {
-                rightBySize.computeIfAbsent(item.size, k -> new ArrayList<>()).add(item);
+                if (!item.sizeKnown) rightUnknownSize.add(item);
+                else if (item.size > 0) rightBySize.computeIfAbsent(item.size, k -> new ArrayList<>()).add(item);
             }
             Map<String, Item> rightByName = new HashMap<>();
             for (Item item : right) {
                 rightByName.putIfAbsent(item.name, item);
             }
-            Set<Long> leftSizes = left.stream().map(i -> i.size).collect(Collectors.toSet());
+            Set<Long> leftSizes = left.stream()
+                    .filter(i -> i.sizeKnown)
+                    .map(i -> i.size)
+                    .collect(Collectors.toSet());
             Set<Long> sharedSizes = rightBySize.keySet().stream()
                     .filter(leftSizes::contains)
                     .collect(Collectors.toSet());
 
-            List<Item> leftPending = left.stream().filter(i -> sharedSizes.contains(i.size)).collect(Collectors.toList());
-            List<Item> rightPending = right.stream().filter(i -> sharedSizes.contains(i.size)).collect(Collectors.toList());
+            List<Item> leftPending = left.stream()
+                    .filter(i -> i.sizeKnown && sharedSizes.contains(i.size)).collect(Collectors.toList());
+            List<Item> rightPending = right.stream()
+                    .filter(i -> i.sizeKnown && sharedSizes.contains(i.size)).collect(Collectors.toList());
+
+            // 右侧有大小未知的文件时, 左侧"大小对不上"的文件也要按内容再试一次
+            boolean needUnknownCompare = !rightUnknownSize.isEmpty();
+            List<Item> leftNoSizeMatch = left.stream()
+                    .filter(i -> i.sizeKnown && !sharedSizes.contains(i.size)).collect(Collectors.toList());
+            List<Item> leftUnknownSize = left.stream().filter(i -> !i.sizeKnown).collect(Collectors.toList());
+            List<Item> leftExtra = new ArrayList<>();
+            if (needUnknownCompare) {
+                leftExtra.addAll(leftNoSizeMatch);
+                leftExtra.addAll(leftUnknownSize);
+            }
 
             boolean strict = Boolean.TRUE.equals(task.request.getStrict());
-            task.hashTotal = leftPending.size() + rightPending.size();
-            task.totalBytes = leftPending.stream().mapToLong(i -> bytesToRead(i.size, strict)).sum()
-                    + rightPending.stream().mapToLong(i -> bytesToRead(i.size, strict)).sum();
+            task.hashTotal = leftPending.size() + rightPending.size() + leftExtra.size() + rightUnknownSize.size();
+            task.totalBytes = leftPending.stream().mapToLong(i -> bytesToRead(i, strict)).sum()
+                    + rightPending.stream().mapToLong(i -> bytesToRead(i, strict)).sum()
+                    + leftExtra.stream().mapToLong(i -> bytesToRead(i, true)).sum()
+                    + rightUnknownSize.stream().mapToLong(i -> bytesToRead(i, true)).sum();
 
             if (task.hashTotal > 0) {
                 task.phase = "HASHING";
                 hashItems(task, leftPending, strict);
                 hashItems(task, rightPending, strict);
+                hashItems(task, rightUnknownSize, true);   // 大小未知只能全量
+                hashItems(task, leftExtra, true);
                 if (task.cancelled) { finishCancelled(task); return; }
             }
 
@@ -235,41 +259,65 @@ public class CompareService {
                             .add(item.fingerprint);
                 }
             }
-            Set<String> leftFingerprints = leftPending.stream()
+            Set<String> rightUnknownFingerprints = rightUnknownSize.stream()
                     .filter(i -> i.fingerprint != null)
                     .map(i -> i.fingerprint)
                     .collect(Collectors.toSet());
+            Set<String> leftFingerprints = new java.util.HashSet<>();
+            java.util.stream.Stream.concat(leftPending.stream(), leftExtra.stream())
+                    .filter(i -> i.fingerprint != null)
+                    .forEach(i -> leftFingerprints.add(i.fingerprint));
 
             List<CompareEntryDTO> entries = new ArrayList<>();
             int identical = 0;
 
             for (Item item : left) {
-                List<Item> sameSizeRight = rightBySize.get(item.size);
                 Item sameName = rightByName.get(item.name);
+
+                // 左侧大小未知: 只能与右侧大小未知的文件按内容比
+                if (!item.sizeKnown) {
+                    if (item.fingerprint != null && rightUnknownFingerprints.contains(item.fingerprint)) {
+                        identical++;
+                    } else {
+                        entries.add(toEntry(SIZE_MISS, item, 0, sameName,
+                                "左侧服务器未返回文件大小，已按内容比对"));
+                    }
+                    continue;
+                }
+
+                List<Item> sameSizeRight = rightBySize.get(item.size);
                 if (sameSizeRight == null || sameSizeRight.isEmpty()) {
-                    entries.add(toEntry(SIZE_MISS, item, 0, sameName));
+                    // 右侧可能有"大小未知"的同内容文件, 已经按内容算过了
+                    if (item.fingerprint != null && rightUnknownFingerprints.contains(item.fingerprint)) {
+                        identical++;
+                    } else {
+                        entries.add(toEntry(SIZE_MISS, item, 0, sameName, null));
+                    }
                     continue;
                 }
                 if (item.fingerprint == null) {
                     // 读不出来就当"没找到"，宁可多报也不漏报
                     task.warnings.incrementAndGet();
-                    entries.add(toEntry(CONTENT_MISS, item, sameSizeRight.size(), sameName));
+                    entries.add(toEntry(CONTENT_MISS, item, sameSizeRight.size(), sameName, null));
                     continue;
                 }
                 Set<String> candidates = rightFingerprints.get(item.size);
                 if (candidates != null && candidates.contains(item.fingerprint)) {
                     identical++;
                 } else {
-                    entries.add(toEntry(CONTENT_MISS, item, sameSizeRight.size(), sameName));
+                    entries.add(toEntry(CONTENT_MISS, item, sameSizeRight.size(), sameName, null));
                 }
             }
 
             // 右侧有多少文件在左侧找不到（仅供参考，不算问题）
             int rightUnmatched = 0;
             for (Item item : right) {
-                if (!sharedSizes.contains(item.size)) {
+                boolean matched = item.fingerprint != null && leftFingerprints.contains(item.fingerprint);
+                if (!item.sizeKnown) {
+                    if (!matched) rightUnmatched++;
+                } else if (!sharedSizes.contains(item.size)) {
                     rightUnmatched++;
-                } else if (item.fingerprint == null || !leftFingerprints.contains(item.fingerprint)) {
+                } else if (!matched) {
                     rightUnmatched++;
                 }
             }
@@ -344,11 +392,12 @@ public class CompareService {
                     queue.add(path);
                     continue;
                 }
-                // 0 字节文件跳过: 部分 WebDAV 服务不返回 content-length,
-                // 会把非空文件报成 0, 让它们和真正的空文件互相"匹配"上, 反而不安全
+                // 真正的空文件跳过; 大小未知(服务端没返回 content-length)的文件要保留,
+                // 后面按内容比对 —— 不能把它当成 0 字节
                 long size = resource.getSize();
-                if (size <= 0) continue;
-                if (size < minSize) continue;
+                boolean sizeKnown = resource.isSizeKnown();
+                if (sizeKnown && size <= 0) continue;
+                if (sizeKnown && size < minSize) continue;
                 if (ignoreHidden && isJunk(resource.getName())) continue;
                 if (counter.get() >= MAX_FILES) {
                     throw new IllegalStateException("文件数量超过 " + MAX_FILES + "，请选择更小的目录范围");
@@ -362,6 +411,7 @@ public class CompareService {
                 item.name = nfc(resource.getName());
                 item.relativePath = nfc(relativePath(rootPath, path));
                 item.size = size;
+                item.sizeKnown = sizeKnown;
                 item.lastModified = resource.getLastModified();
                 files.add(item);
                 counter.incrementAndGet();
@@ -405,7 +455,7 @@ public class CompareService {
      */
     private String fingerprint(CompareTask task, Item item, boolean strict) throws Exception {
         MessageDigest md = MessageDigest.getInstance("SHA-256");
-        boolean full = strict || item.size <= FULL_HASH_LIMIT;
+        boolean full = strict || !item.sizeKnown || item.size <= FULL_HASH_LIMIT;
         md.update((full ? "L3:" : "L2:").getBytes(java.nio.charset.StandardCharsets.UTF_8));
         md.update(Long.toString(item.size).getBytes(java.nio.charset.StandardCharsets.UTF_8));
 
@@ -437,12 +487,22 @@ public class CompareService {
         }
     }
 
+    private long bytesToRead(Item item, boolean strict) {
+        if (!item.sizeKnown) return 0;   // 无法预估
+        return bytesToRead(item.size, strict);
+    }
+
     private long bytesToRead(long size, boolean strict) {
         if (strict || size <= FULL_HASH_LIMIT) return size;
         return Math.min(size, SAMPLE_BYTES * 2);
     }
 
     private CompareEntryDTO toEntry(String type, Item left, int rightSameSizeCount, Item sameNameRight) {
+        return toEntry(type, left, rightSameSizeCount, sameNameRight, null);
+    }
+
+    private CompareEntryDTO toEntry(String type, Item left, int rightSameSizeCount, Item sameNameRight,
+                                    String hintOverride) {
         CompareEntryDTO e = new CompareEntryDTO();
         e.setType(type);
         e.setRelativePath(left.relativePath);
@@ -453,6 +513,11 @@ public class CompareService {
         if (sameNameRight != null) {
             e.setRightSameNamePath(sameNameRight.path);
             e.setRightSameNameSize(sameNameRight.size);
+        }
+
+        if (hintOverride != null) {
+            e.setRightHint(hintOverride);
+            return e;
         }
 
         if (SIZE_MISS.equals(type)) {
@@ -482,6 +547,8 @@ public class CompareService {
         s.setContentMissCount((int) entries.stream().filter(e -> CONTENT_MISS.equals(e.getType())).count());
         s.setIdenticalCount(identical);
         s.setRightUnmatchedCount(rightUnmatched);
+        s.setLeftUnknownSizeCount(task.leftUnknownSizeCount);
+        s.setRightUnknownSizeCount(task.rightUnknownSizeCount);
         s.setLeftFiles(task.scannedLeft.longValue());
         s.setRightFiles(task.scannedRight.longValue());
         s.setDurationMs(System.currentTimeMillis() - task.startedAtMs);
@@ -623,6 +690,8 @@ public class CompareService {
         String name;
         String relativePath;
         long size;
+        /** 服务端是否返回了大小; false 表示未知(不能当成空文件) */
+        boolean sizeKnown = true;
         LocalDateTime lastModified;
         volatile String fingerprint;
     }
@@ -645,6 +714,8 @@ public class CompareService {
         volatile CompareSummaryDTO summary;
         volatile String leftLabel = "";
         volatile String rightLabel = "";
+        volatile int leftUnknownSizeCount = 0;
+        volatile int rightUnknownSizeCount = 0;
 
         final AtomicInteger scannedLeft = new AtomicInteger();
         final AtomicInteger scannedRight = new AtomicInteger();

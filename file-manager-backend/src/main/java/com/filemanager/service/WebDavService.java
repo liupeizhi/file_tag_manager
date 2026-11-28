@@ -153,7 +153,10 @@ public class WebDavService implements FileProtocolService {
         fr.setPath(resource.getPath());
         fr.setName(getNameFromPath(resource.getPath()));
         fr.setDirectory(resource.isDirectory());
-        fr.setSize(resource.getContentLength() != null ? resource.getContentLength() : 0);
+        Long contentLength = resource.getContentLength();
+        fr.setSize(contentLength != null ? contentLength : 0);
+        // 有些 WebDAV 服务不返回 content-length, 不能把这类文件当成 0 字节
+        fr.setSizeKnown(contentLength != null);
         fr.setContentType(resource.getContentType());
         if (resource.getModified() != null) {
             fr.setLastModified(LocalDateTime.ofInstant(resource.getModified().toInstant(), ZoneId.systemDefault()));

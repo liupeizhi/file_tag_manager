@@ -146,6 +146,12 @@
           <template v-if="task.summary.rightUnmatchedCount">
             右侧另有 {{ task.summary.rightUnmatchedCount }} 个文件在左侧找不到，不影响结论。
           </template>
+          <template v-if="task.summary.rightUnknownSizeCount">
+            右侧有 {{ task.summary.rightUnknownSizeCount }} 个文件未返回大小，已改为按内容比对。
+          </template>
+          <template v-if="task.summary.leftUnknownSizeCount">
+            左侧有 {{ task.summary.leftUnknownSizeCount }} 个文件未返回大小，已改为按内容比对。
+          </template>
           <template v-if="!strict">当前按「大小 + 头尾采样」判断。</template>
         </div>
 
