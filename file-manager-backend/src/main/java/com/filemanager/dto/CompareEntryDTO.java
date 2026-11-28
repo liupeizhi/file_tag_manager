@@ -27,4 +27,10 @@ public class CompareEntryDTO {
 
     /** 右侧同样大小的文件数量（0 表示没有） */
     private Integer rightSameSizeCount;
+
+    /** 右侧「同名」文件的路径（存在时给出，便于核对是不是大小对不上） */
+    private String rightSameNamePath;
+
+    /** 右侧「同名」文件的大小（字节） */
+    private Long rightSameNameSize;
 }

@@ -168,14 +168,16 @@ public class CompareService {
         CompareTask task = requireTask(taskId);
         StringBuilder sb = new StringBuilder();
         sb.append('\uFEFF');
-        sb.append("差异类型,相对路径,左侧完整路径,大小(字节),修改时间,说明\n");
+        sb.append("差异类型,相对路径,左侧完整路径,大小(字节),修改时间,说明,右侧同名路径,右侧同名大小(字节)\n");
         for (CompareEntryDTO e : task.entries) {
             sb.append(csv(typeLabel(e.getType()))).append(',')
                     .append(csv(e.getRelativePath())).append(',')
                     .append(csv(e.getLeftPath())).append(',')
                     .append(e.getLeftSize() == null ? "" : e.getLeftSize()).append(',')
                     .append(csv(e.getLeftModified())).append(',')
-                    .append(csv(e.getRightHint())).append('\n');
+                    .append(csv(e.getRightHint())).append(',')
+                    .append(csv(e.getRightSameNamePath())).append(',')
+                    .append(e.getRightSameNameSize() == null ? "" : e.getRightSameNameSize()).append('\n');
         }
         return sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
     }
@@ -199,6 +201,10 @@ public class CompareService {
             Map<Long, List<Item>> rightBySize = new HashMap<>();
             for (Item item : right) {
                 rightBySize.computeIfAbsent(item.size, k -> new ArrayList<>()).add(item);
+            }
+            Map<String, Item> rightByName = new HashMap<>();
+            for (Item item : right) {
+                rightByName.putIfAbsent(item.name, item);
             }
             Set<Long> leftSizes = left.stream().map(i -> i.size).collect(Collectors.toSet());
             Set<Long> sharedSizes = rightBySize.keySet().stream()
@@ -239,21 +245,22 @@ public class CompareService {
 
             for (Item item : left) {
                 List<Item> sameSizeRight = rightBySize.get(item.size);
+                Item sameName = rightByName.get(item.name);
                 if (sameSizeRight == null || sameSizeRight.isEmpty()) {
-                    entries.add(toEntry(SIZE_MISS, item, 0));
+                    entries.add(toEntry(SIZE_MISS, item, 0, sameName));
                     continue;
                 }
                 if (item.fingerprint == null) {
                     // 读不出来就当"没找到"，宁可多报也不漏报
                     task.warnings.incrementAndGet();
-                    entries.add(toEntry(CONTENT_MISS, item, sameSizeRight.size()));
+                    entries.add(toEntry(CONTENT_MISS, item, sameSizeRight.size(), sameName));
                     continue;
                 }
                 Set<String> candidates = rightFingerprints.get(item.size);
                 if (candidates != null && candidates.contains(item.fingerprint)) {
                     identical++;
                 } else {
-                    entries.add(toEntry(CONTENT_MISS, item, sameSizeRight.size()));
+                    entries.add(toEntry(CONTENT_MISS, item, sameSizeRight.size(), sameName));
                 }
             }
 
@@ -337,11 +344,13 @@ public class CompareService {
                     queue.add(path);
                     continue;
                 }
+                // 0 字节文件跳过: 部分 WebDAV 服务不返回 content-length,
+                // 会把非空文件报成 0, 让它们和真正的空文件互相"匹配"上, 反而不安全
                 long size = resource.getSize();
                 if (size <= 0) continue;
                 if (size < minSize) continue;
                 if (ignoreHidden && isJunk(resource.getName())) continue;
-                if (files.size() + counter.get() >= MAX_FILES) {
+                if (counter.get() >= MAX_FILES) {
                     throw new IllegalStateException("文件数量超过 " + MAX_FILES + "，请选择更小的目录范围");
                 }
                 if (!seen.add(path)) continue;
@@ -433,7 +442,7 @@ public class CompareService {
         return Math.min(size, SAMPLE_BYTES * 2);
     }
 
-    private CompareEntryDTO toEntry(String type, Item left, int rightSameSizeCount) {
+    private CompareEntryDTO toEntry(String type, Item left, int rightSameSizeCount, Item sameNameRight) {
         CompareEntryDTO e = new CompareEntryDTO();
         e.setType(type);
         e.setRelativePath(left.relativePath);
@@ -441,10 +450,26 @@ public class CompareService {
         e.setLeftSize(left.size);
         e.setLeftModified(fmt(left.lastModified));
         e.setRightSameSizeCount(rightSameSizeCount);
+        if (sameNameRight != null) {
+            e.setRightSameNamePath(sameNameRight.path);
+            e.setRightSameNameSize(sameNameRight.size);
+        }
+
         if (SIZE_MISS.equals(type)) {
-            e.setRightHint("右侧没有相同大小的文件");
+            if (sameNameRight != null) {
+                // 有同名文件却走到这里, 说明大小对不上(或者上游没读到正确大小)
+                String sizeText = humanSize(sameNameRight.size);
+                String sameLabel = sameNameRight.size == left.size ? "同名同大小" : "同名但大小不同";
+                e.setRightHint("右侧有" + sameLabel + "的文件（" + sizeText + "）：" + sameNameRight.path);
+            } else {
+                e.setRightHint("右侧没有相同大小的文件");
+            }
         } else {
-            e.setRightHint("右侧有 " + rightSameSizeCount + " 个相同大小的文件，但内容都不同");
+            String base = "右侧有 " + rightSameSizeCount + " 个相同大小的文件，但内容都不同";
+            if (sameNameRight != null) {
+                base += "；其中同名文件为 " + humanSize(sameNameRight.size) + "：" + sameNameRight.path;
+            }
+            e.setRightHint(base);
         }
         return e;
     }
@@ -561,6 +586,15 @@ public class CompareService {
         StringBuilder sb = new StringBuilder(bytes.length * 2);
         for (byte b : bytes) sb.append(String.format("%02x", b));
         return sb.toString();
+    }
+
+    private static String humanSize(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        double kb = bytes / 1024.0;
+        if (kb < 1024) return String.format("%.1f KB", kb);
+        double mb = kb / 1024.0;
+        if (mb < 1024) return String.format("%.1f MB", mb);
+        return String.format("%.2f GB", mb / 1024.0);
     }
 
     private static String csv(String value) {
