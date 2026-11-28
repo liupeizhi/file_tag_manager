@@ -33,7 +33,7 @@
         <div class="pick-arrow">→</div>
 
         <div class="pick-card">
-          <div class="pick-title">右侧目录（应有左侧的全部文件）</div>
+          <div class="pick-title">右侧目录<span class="pick-tag">在其全目录里找相同内容</span></div>
           <el-select
             v-model="right.serverId"
             placeholder="选择服务器"
@@ -63,7 +63,7 @@
         />
         <span class="opt-unit">MB</span>
         <el-checkbox v-model="ignoreHidden">忽略隐藏/系统文件</el-checkbox>
-        <el-tooltip content="对「右侧存在且大小相同」的文件再读内容哈希，能发现同大小但内容不同的情况" placement="top">
+        <el-tooltip content="默认按「大小 + 头尾各 4MB」判断；勾选后读完整内容算哈希，最准但最慢" placement="top">
           <el-checkbox v-model="strict">严格模式</el-checkbox>
         </el-tooltip>
 
@@ -106,19 +106,16 @@
       <template v-if="task && task.status === 'DONE' && task.summary">
         <div class="summary">
           <div class="sum-item highlight">
-            <b>{{ task.summary.diffCount }}</b><span>未在右侧找到</span>
+            <b>{{ task.summary.diffCount }}</b><span>未找到</span>
           </div>
           <div class="sum-item">
-            <b>{{ task.summary.leftOnlyCount }}</b><span>右侧没有</span>
+            <b>{{ task.summary.sizeMissCount }}</b><span>无同大小</span>
           </div>
           <div class="sum-item">
-            <b>{{ task.summary.sizeDiffCount }}</b><span>大小不同</span>
+            <b>{{ task.summary.contentMissCount }}</b><span>内容不同</span>
           </div>
           <div class="sum-item">
-            <b>{{ task.summary.contentDiffCount }}</b><span>内容不同</span>
-          </div>
-          <div class="sum-item">
-            <b>{{ task.summary.identicalCount }}</b><span>已存在</span>
+            <b>{{ task.summary.identicalCount }}</b><span>已找到</span>
           </div>
           <div class="sum-actions">
             <el-button size="small" :disabled="!entryTotal" @click="exportCsv">导出报告 CSV</el-button>
@@ -128,9 +125,8 @@
         <div class="filter-row">
           <el-radio-group v-model="filters.type" size="small" @change="applyFilters">
             <el-radio-button value="all">全部</el-radio-button>
-            <el-radio-button value="LEFT_ONLY">右侧没有</el-radio-button>
-            <el-radio-button value="SIZE_DIFF">大小不同</el-radio-button>
-            <el-radio-button value="CONTENT_DIFF" :disabled="!strict">内容不同</el-radio-button>
+            <el-radio-button value="SIZE_MISS">无同大小</el-radio-button>
+            <el-radio-button value="CONTENT_MISS">内容不同</el-radio-button>
           </el-radio-group>
           <span class="opt-label">最小</span>
           <el-input-number
@@ -146,19 +142,21 @@
         </div>
 
         <div class="result-hint">
-          只检查左侧的文件是否都在右侧；右侧多出来的
-          {{ task.summary.rightOnlyCount }} 个文件不影响结论。
-          <template v-if="!strict">当前按「路径 + 大小」判断，未读取内容。</template>
+          按<strong>内容</strong>匹配，不看路径：只要右侧任意位置存在相同内容的文件，就算已上传。
+          <template v-if="task.summary.rightUnmatchedCount">
+            右侧另有 {{ task.summary.rightUnmatchedCount }} 个文件在左侧找不到，不影响结论。
+          </template>
+          <template v-if="!strict">当前按「大小 + 头尾采样」判断。</template>
         </div>
 
         <el-empty
           v-if="!entryTotal"
-          description="左侧的文件在右侧都能找到"
+          description="左侧文件在右侧都能找到相同内容"
         />
 
         <template v-else>
           <el-table :data="entries" size="small" border class="cmp-table" height="44vh">
-            <el-table-column label="类型" width="100">
+            <el-table-column label="类型" width="150">
               <template #default="{ row }">
                 <el-tag size="small" :type="tagType(row.type)" effect="plain">
                   {{ typeLabel(row.type) }}
@@ -166,26 +164,16 @@
               </template>
             </el-table-column>
             <el-table-column prop="relativePath" label="相对路径" min-width="180" show-overflow-tooltip />
-            <el-table-column label="左侧完整路径" min-width="240" show-overflow-tooltip>
+            <el-table-column label="左侧完整路径" min-width="260" show-overflow-tooltip>
               <template #default="{ row }">{{ row.leftPath }}</template>
             </el-table-column>
-            <el-table-column label="右侧完整路径" min-width="240" show-overflow-tooltip>
-              <template #default="{ row }">
-                <span :class="{ missing: !row.rightExists }">
-                  {{ row.rightPath }}<template v-if="!row.rightExists">（不存在）</template>
-                </span>
-              </template>
+            <el-table-column label="大小" width="100">
+              <template #default="{ row }">{{ formatFileSize(row.leftSize) }}</template>
             </el-table-column>
-            <el-table-column label="大小（左 / 右）" width="160">
-              <template #default="{ row }">
-                {{ formatFileSize(row.leftSize) }}
-                <template v-if="row.rightSize != null"> / {{ formatFileSize(row.rightSize) }}</template>
-                <template v-else> / —</template>
-              </template>
-            </el-table-column>
-            <el-table-column label="修改时间（左）" width="160">
+            <el-table-column label="修改时间" width="160">
               <template #default="{ row }">{{ row.leftModified || '—' }}</template>
             </el-table-column>
+            <el-table-column prop="rightHint" label="说明" min-width="220" show-overflow-tooltip />
             <el-table-column label="操作" width="90" fixed="right">
               <template #default="{ row }">
                 <el-button link size="small" @click="copyPaths(row)">复制路径</el-button>
@@ -290,16 +278,14 @@ const phaseText = computed(() => {
 })
 
 function typeLabel(type) {
-  if (type === 'LEFT_ONLY') return '右侧没有'
-  if (type === 'SIZE_DIFF') return '大小不同'
-  if (type === 'CONTENT_DIFF') return '内容不同'
+  if (type === 'SIZE_MISS') return '未找到（无同大小）'
+  if (type === 'CONTENT_MISS') return '未找到（内容不同）'
   return type
 }
 
 function tagType(type) {
-  if (type === 'LEFT_ONLY') return 'danger'
-  if (type === 'SIZE_DIFF') return 'warning'
-  if (type === 'CONTENT_DIFF') return 'warning'
+  if (type === 'SIZE_MISS') return 'danger'
+  if (type === 'CONTENT_MISS') return 'warning'
   return 'info'
 }
 
@@ -448,7 +434,7 @@ function handlePageChange(p) {
 }
 
 async function copyPaths(row) {
-  const text = [row.leftPath, row.rightExists ? row.rightPath : ''].filter(Boolean).join('\n')
+  const text = row.leftPath
   try {
     await navigator.clipboard.writeText(text)
     ElMessage.success('已复制路径')
