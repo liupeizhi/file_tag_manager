@@ -57,7 +57,7 @@ app:
     max-convert-seconds: ${APP_VIDEO_MAX_CONVERT_SECONDS:300}
     max-size-bytes: ${APP_VIDEO_MAX_SIZE_BYTES:2147483648}
   cors:
-    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173,http://localhost:5183}
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173,http://localhost:5183,http://localhost:16666,http://127.0.0.1:16666}
   file:
     max-recursion-depth: 20
     path:
