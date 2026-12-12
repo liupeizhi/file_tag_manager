@@ -98,7 +98,7 @@ public class FileService {
         List<FileResource> resources = service.listFiles(server, path);
         
         return resources.stream()
-                .filter(r -> !r.getPath().equals(path))
+                .filter(r -> !isSamePath(r.getPath(), path))
                 .map(r -> toDTO(r, serverId))
                 .collect(Collectors.toList());
     }
@@ -116,7 +116,7 @@ public class FileService {
         List<FileResource> resources = service.listFiles(server, path != null ? path : "/");
         
         List<FileDTO> allFiles = resources.stream()
-                .filter(r -> !r.getPath().equals(path))
+                .filter(r -> !isSamePath(r.getPath(), path))
                 .map(r -> toDTO(r, serverId))
                 .collect(Collectors.toList());
         
@@ -229,7 +229,7 @@ public class FileService {
         try {
             List<FileResource> resources = service.listFiles(server, path);
             for (FileResource resource : resources) {
-                if (!resource.getPath().equals(path)) {
+                if (!isSamePath(resource.getPath(), path)) {
                     allResources.put(resource.getPath(), resource);
                     if (resource.isDirectory()) {
                         collectResources(service, server, resource.getPath(), allResources, currentDepth + 1);
@@ -264,7 +264,7 @@ public class FileService {
         try {
             List<FileResource> resources = service.listFiles(server, path);
             for (FileResource resource : resources) {
-                if (resource.getPath().equals(path)) {
+                if (isSamePath(resource.getPath(), path)) {
                     continue;
                 }
                 if (!resource.isDirectory()) {
@@ -443,6 +443,24 @@ public class FileService {
         service.createDirectory(server, path);
     }
     
+    /**
+     * 统一路径写法：补前导斜杠、合并重复斜杠、去掉末尾斜杠。
+     * WebDAV 返回的「目录自身」路径通常带尾斜杠，而前端导航传进来的路径不带，
+     * 直接字符串比较会让当前目录混进文件列表。
+     */
+    private static String normalizePath(String path) {
+        if (path == null || path.isBlank()) return "/";
+        String s = path.trim().replace('\\', '/');
+        if (!s.startsWith("/")) s = "/" + s;
+        s = s.replaceAll("/{2,}", "/");
+        while (s.length() > 1 && s.endsWith("/")) s = s.substring(0, s.length() - 1);
+        return s;
+    }
+
+    private static boolean isSamePath(String a, String b) {
+        return normalizePath(a).equals(normalizePath(b));
+    }
+
     private ServerConfig getServer(Long serverId) {
         ServerConfig server = serverConfigRepository.findById(serverId)
                 .orElseThrow(() -> new RuntimeException("服务器不存在"));
