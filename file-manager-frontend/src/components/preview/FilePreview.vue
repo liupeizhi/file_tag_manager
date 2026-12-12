@@ -11,7 +11,26 @@
           <div class="dialog-header" @mousedown="startDrag">
             <span class="dialog-title">{{ file?.name || '文件预览' }}</span>
             <div class="dialog-controls">
-              <el-button text size="small" @click="toggleMaximize">
+              <el-tooltip :content="isFavorited ? '取消收藏' : '收藏'" placement="bottom">
+                <button
+                  class="preview-action preview-heart"
+                  :class="{ active: isFavorited }"
+                  @mousedown.stop
+                  @click.stop="toggleFavorite"
+                >
+                  <svg viewBox="0 0 24 24">
+                    <path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" />
+                  </svg>
+                </button>
+              </el-tooltip>
+
+              <el-tooltip content="设置标签" placement="bottom">
+                <button class="preview-action" @mousedown.stop @click.stop="openTagDialog">
+                  <el-icon :size="16"><PriceTag /></el-icon>
+                </button>
+              </el-tooltip>
+
+              <el-button text size="small" @mousedown.stop @click="toggleMaximize">
                 <el-icon><FullScreen v-if="!isMaximized" /><CopyDocument v-else /></el-icon>
               </el-button>
               <el-button text size="small" @click="close">
@@ -361,17 +380,26 @@
         </div>
       </div>
     </Transition>
+
+    <FileTagDialog
+      v-model="showTagDialog"
+      :file="file"
+      :server-id="serverId"
+      @saved="handleTagsSaved"
+    />
   </Teleport>
 </template>
 
 <script setup>
 import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
 import { ElMessage } from 'element-plus'
+import FileTagDialog from '@/components/tag/FileTagDialog.vue'
+import { useFavoriteStore } from '@/store/favorite'
 import {
   FullScreen, Close, CopyDocument, Loading, WarningFilled,
   Headset, ArrowLeft, ArrowRight, Download, Document,
   ZoomIn, ZoomOut, RefreshRight, Aim, List,
-  VideoPlay, VideoPause, ArrowDown, Link
+  VideoPlay, VideoPause, ArrowDown, Link, PriceTag
 } from '@element-plus/icons-vue'
 import { getFileTypeInfo, formatFileSize } from '@/utils/file-type'
 import { downloadFile } from '@/api/file'
@@ -393,6 +421,10 @@ const videoErrorHint = ref(null)
 const textContent = ref('')
 const renderedMarkdown = ref('')
 const highlightedCode = ref('')
+
+const favoriteStore = useFavoriteStore()
+const showTagDialog = ref(false)
+const isFavorited = computed(() => favoriteStore.isFavorite(props.serverId, props.file?.path))
 
 const dialogRef = ref(null)
 const videoRef = ref(null)
@@ -443,6 +475,8 @@ watch(() => props.modelValue, async (val) => {
   if (val && props.file) {
     resetDialog()
     await loadPreview()
+    // 预览可能不是从文件列表进来的(关系图等), 这里补一次收藏列表, 保证心形状态准确
+    favoriteStore.load().catch(() => {})
   }
 })
 
@@ -976,6 +1010,30 @@ function onVideoTimeUpdate() {
   if (videoRef.value) {
     videoCurrentTime.value = videoRef.value.currentTime
   }
+}
+
+async function toggleFavorite() {
+  if (!props.file?.path || props.serverId == null) return
+  try {
+    const favorited = await favoriteStore.toggle({
+      serverId: props.serverId,
+      path: props.file.path,
+      name: props.file.name,
+      isDirectory: false
+    })
+    ElMessage.success(favorited ? '已收藏' : '已取消收藏')
+  } catch (e) {
+    ElMessage.error('收藏操作失败')
+  }
+}
+
+function openTagDialog() {
+  if (!props.file) return
+  showTagDialog.value = true
+}
+
+function handleTagsSaved() {
+  // 文件列表里的标签列会在下次刷新时更新; 这里不需要额外处理
 }
 
 function startDrag(e) {
@@ -1532,6 +1590,46 @@ function handleKeyup(e) {
 
 .dialog-controls .el-button:hover {
   color: var(--text-primary);
+}
+
+/* 头部的小圆按钮 */
+.preview-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: color var(--transition-fast), background var(--transition-fast);
+}
+
+.preview-action:hover {
+  color: var(--text-primary);
+  background: var(--bg-secondary);
+}
+
+.preview-heart svg {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  transition: fill var(--transition-fast), stroke var(--transition-fast), transform var(--transition-fast);
+}
+
+.preview-heart:hover svg {
+  stroke: #f56c6c;
+  transform: scale(1.12);
+}
+
+.preview-heart.active svg {
+  fill: #f56c6c;
+  stroke: #f56c6c;
 }
 
 .dialog-body {
