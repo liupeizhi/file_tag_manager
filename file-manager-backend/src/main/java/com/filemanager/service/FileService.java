@@ -10,6 +10,11 @@ import com.filemanager.exception.ProtocolException;
 import com.filemanager.repository.FileMetadataRepository;
 import com.filemanager.repository.FileTagRelationRepository;
 import com.filemanager.repository.ServerConfigRepository;
+import com.fasterxml.jackson.core.JsonGenerator;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.SerializerProvider;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
@@ -18,7 +23,9 @@ import org.springframework.data.domain.Sort;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
@@ -303,13 +310,90 @@ public class FileService {
     public List<FileDTO> getAllFilesRecursive(Long serverId, String path) {
         ServerConfig server = getServer(serverId);
         FileProtocolService service = getProtocolService(server);
-        
+
         Map<String, FileResource> allResources = new HashMap<>();
         collectResources(service, server, path, allResources);
-        
+
         return allResources.values().stream()
                 .map(r -> toDTO(r, serverId))
                 .collect(Collectors.toList());
+    }
+
+    /**
+     * 流式导出整个目录(JSON 数组)。
+     *
+     * 旧做法是先把整棵树收进 List、再拼成一个超大 JSON 字符串,
+     * 大目录要等全部扫完才吐出第一个字节, 很容易撞上 nginx 默认 60s 的读超时。
+     *
+     * 这里边遍历边写出: 先立即输出 '[' 并 flush(浏览器马上开始下载),
+     * 之后每扫完一层目录再 flush 一次。只要单层目录的 WebDAV 耗时
+     * 不超过网关超时, 导出就没有总时长限制, 内存里也不再保留整棵树。
+     */
+    public void exportDirectory(Long serverId, String path, OutputStream out) throws IOException {
+        ServerConfig server = getServer(serverId);
+        FileProtocolService service = getProtocolService(server);
+        String baseUrl = server != null ? server.getUrl() : "";
+
+        ObjectMapper mapper = new ObjectMapper();
+        mapper.registerModule(new JavaTimeModule());
+        mapper.disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+        com.fasterxml.jackson.databind.SerializerProvider provider = mapper.getSerializerProviderInstance();
+
+        JsonGenerator gen = mapper.getFactory().createGenerator(out);
+        // 输出流由容器负责关闭, 这里不用自动关
+        gen.disable(JsonGenerator.Feature.AUTO_CLOSE_TARGET);
+        Set<String> seen = new HashSet<>();
+        gen.writeStartArray();
+        gen.flush();
+        streamResources(service, server, serverId, baseUrl, path, 0, seen, provider, gen);
+        gen.writeEndArray();
+        gen.flush();
+    }
+
+    private void streamResources(FileProtocolService service, ServerConfig server, Long serverId,
+                                 String baseUrl, String path, int depth, Set<String> seen,
+                                 com.fasterxml.jackson.databind.SerializerProvider provider,
+                                 JsonGenerator gen) throws IOException {
+        if (depth > MAX_RECURSION_DEPTH) {
+            return;
+        }
+        List<FileResource> resources;
+        try {
+            resources = service.listFiles(server, path);
+        } catch (Exception e) {
+            // 与 collectResources 一致: 单层失败忽略, 继续导出其它分支
+            return;
+        }
+        for (FileResource resource : resources) {
+            if (isSamePath(resource.getPath(), path)) {
+                continue;
+            }
+            if (!seen.add(resource.getPath())) {
+                continue;
+            }
+            FileDTO dto = toDTO(resource, serverId);
+            applyExportBaseUrl(dto, baseUrl);
+            provider.defaultSerializeValue(dto, gen);
+            if (resource.isDirectory()) {
+                streamResources(service, server, serverId, baseUrl, resource.getPath(),
+                        depth + 1, seen, provider, gen);
+            }
+        }
+        // 每层目录结束 flush 一次, 网关能持续收到数据, 不会被判超时
+        gen.flush();
+    }
+
+    private static void applyExportBaseUrl(FileDTO file, String baseUrl) {
+        if (file.getPath() != null && baseUrl != null && !baseUrl.isEmpty()) {
+            String filePath = file.getPath();
+            if (filePath.startsWith("/")) {
+                file.setFullPath(baseUrl + filePath);
+            } else {
+                file.setFullPath(baseUrl + "/" + filePath);
+            }
+        } else {
+            file.setFullPath(file.getPath());
+        }
     }
     
     /**

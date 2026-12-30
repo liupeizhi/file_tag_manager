@@ -2,11 +2,10 @@ package com.filemanager.controller;
 
 import com.filemanager.dto.ApiResponse;
 import com.filemanager.dto.FileDTO;
-import com.filemanager.entity.ServerConfig;
-import com.filemanager.repository.ServerConfigRepository;
 import com.filemanager.service.FileService;
 import com.filemanager.util.PathValidator;
 import com.filemanager.util.RangedResponse;
+import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.InputStreamResource;
 import org.springframework.core.io.Resource;
@@ -17,6 +16,7 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
+import java.io.IOException;
 import java.io.InputStream;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -29,9 +29,6 @@ public class FileController {
 
     @Autowired
     private FileService fileService;
-
-    @Autowired
-    private ServerConfigRepository serverConfigRepository;
 
     @Autowired
     private PathValidator pathValidator;
@@ -215,46 +212,20 @@ public class FileController {
     }
     
     @GetMapping("/export")
-    public ResponseEntity<Resource> exportDirectory(
+    public void exportDirectory(
             @RequestParam Long serverId,
-            @RequestParam(defaultValue = "/") String path) {
-        List<FileDTO> files = fileService.getAllFilesRecursive(serverId, path);
-        
-        ServerConfig server = serverConfigRepository.findById(serverId).orElse(null);
-        String baseUrl = server != null ? server.getUrl() : "";
-        
-        for (FileDTO file : files) {
-            if (file.getPath() != null && baseUrl != null && !baseUrl.isEmpty()) {
-                String filePath = file.getPath();
-                if (filePath.startsWith("/")) {
-                    file.setFullPath(baseUrl + filePath);
-                } else {
-                    file.setFullPath(baseUrl + "/" + filePath);
-                }
-            } else {
-                file.setFullPath(file.getPath());
-            }
-        }
-        
-        String jsonContent;
-        try {
-            com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
-            mapper.registerModule(new com.fasterxml.jackson.datatype.jsr310.JavaTimeModule());
-            mapper.disable(com.fasterxml.jackson.databind.SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
-            mapper.enable(com.fasterxml.jackson.databind.SerializationFeature.INDENT_OUTPUT);
-            jsonContent = mapper.writeValueAsString(files);
-        } catch (Exception e) {
-            throw new RuntimeException("导出失败: " + e.getMessage());
-        }
-        
+            @RequestParam(defaultValue = "/") String path,
+            HttpServletResponse response) throws IOException {
         String filename = "directory_" + path.replace("/", "_").replaceAll("^_+$", "root") + ".json";
         String encodedFilename = URLEncoder.encode(filename, StandardCharsets.UTF_8);
-        
-        InputStream stream = new java.io.ByteArrayInputStream(jsonContent.getBytes(StandardCharsets.UTF_8));
-        
-        return ResponseEntity.ok()
-                .contentType(MediaType.APPLICATION_JSON)
-                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + encodedFilename + "\"")
-                .body(new InputStreamResource(stream));
+
+        response.setContentType(MediaType.APPLICATION_JSON_VALUE);
+        response.setCharacterEncoding(StandardCharsets.UTF_8.name());
+        response.setHeader(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + encodedFilename + "\"");
+        // 让 nginx 不要缓冲, 边生成边发给浏览器(否则大目录会把响应攒在 nginx 里)
+        response.setHeader("X-Accel-Buffering", "no");
+
+        // 边遍历边写: 不等整棵树扫完, 第一块数据立即发出
+        fileService.exportDirectory(serverId, path, response.getOutputStream());
     }
 }
